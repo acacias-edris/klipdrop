@@ -1,0 +1,24 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+.vite/
+.wrangler/
+target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Environment & Secrets (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.key
+
+# Visual QA Screenshots & Temp Logs (Keep repo <100 MB)
+qa-screenshots/
+*.log
+ERROR_LOG.md
+.DS_Store
+Thumbs.db

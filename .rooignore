@@ -1,0 +1,13 @@
+# Strict privacy shield for Tier 4 Free API Spillover
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
+qa-screenshots/
+node_modules/
+target/
+apps/desktop/src-tauri/target/
+dist/
+pnpm-lock.yaml
+Cargo.lock

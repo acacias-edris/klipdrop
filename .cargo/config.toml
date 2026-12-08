@@ -1,0 +1,9 @@
+[build]
+jobs = 2
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 1
