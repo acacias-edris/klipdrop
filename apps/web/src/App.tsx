@@ -22,6 +22,7 @@ import { TargetDeviceSelect } from "./components/TargetDeviceSelect";
 import { TopStatusBar } from "./components/TopStatusBar";
 import { TransferDropzone } from "./components/TransferDropzone";
 import { useKlipDropEngine } from "./hooks/useKlipDropEngine";
+import { formatBytes } from "./services/transfer-engine";
 
 type MobileTab = "radar" | "scratchpad" | "transfers";
 
@@ -41,8 +42,9 @@ export default function App() {
   const [clipboardPaused, setClipboardPaused] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
 
-  const engine = useKlipDropEngine(clipboardPaused);
+  const engine = useKlipDropEngine(clipboardPaused, setClipboardPaused);
   const {
+    isDesktop,
     demoMode,
     guestModeActive,
     pairingCode,
@@ -53,6 +55,7 @@ export default function App() {
     devices,
     clips,
     transfers,
+    pendingOffers,
     targetDeviceId,
     setTargetDeviceId,
     directOnlyLargeFiles,
@@ -66,6 +69,8 @@ export default function App() {
     handleJoinRoom,
     handleToggleTrust,
     handleFilesSelected: engineHandleFilesSelected,
+    handlePickFiles,
+    handleRespondFileOffer,
     pushTextClip,
     pushPastedImage,
     handleChangePolicy,
@@ -73,6 +78,8 @@ export default function App() {
     handleResendTransfer,
     handleToggleDirectOnly,
     handlePickSaveDirectory,
+    handleOpenFileInFolder,
+    handleOpenExternalUrl,
   } = engine;
 
   const [draftClip, setDraftClip] = useState("");
@@ -418,6 +425,7 @@ export default function App() {
                         onCopy={(item) =>
                           toast(`Copied ${item.kind.toUpperCase()} to clipboard`)
                         }
+                        onOpenUrl={isDesktop ? handleOpenExternalUrl : undefined}
                       />
                     ))}
                   </div>
@@ -449,7 +457,42 @@ export default function App() {
                 targetDeviceName={targetDevice?.name ?? "Paired Device"}
                 disabled={!targetDevice && !hasRemoteHistory}
                 onFilesSelected={handleFilesSelected}
+                onPickFiles={
+                  isDesktop ? () => handlePickFiles(targetDevice) : undefined
+                }
               />
+
+              {pendingOffers.map((offer) => (
+                <div
+                  key={`${offer.peerId}-${offer.transferId}`}
+                  className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 select-none"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-[14px] font-medium text-[var(--text-primary)]">
+                      {offer.relPath}
+                    </p>
+                    <p className="font-mono-data truncate text-[12px] text-[var(--text-secondary)]">
+                      {`${formatBytes(offer.size)} · From ${offer.deviceName}${offer.isGuest ? " (Guest)" : ""}`}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleRespondFileOffer(offer, false)}
+                      className="kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                    >
+                      Decline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRespondFileOffer(offer, true)}
+                      className="kd-btn-primary kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] px-3 text-[12px] font-semibold kd-transition hover:opacity-90"
+                    >
+                      Accept
+                    </button>
+                  </div>
+                </div>
+              ))}
 
               {pendingFilesCount > 0 ? (
                 <div
@@ -478,6 +521,9 @@ export default function App() {
                   saveDirName={saveDirName}
                   canPickDirectory={canPickDirectory}
                   onPickSaveDirectory={() => void handlePickSaveDirectory()}
+                  onOpenSaveFolder={
+                    isDesktop ? () => handleOpenFileInFolder() : undefined
+                  }
                 />
               ) : null}
 
@@ -504,6 +550,9 @@ export default function App() {
                       onChangePolicy={handleChangePolicy}
                       onCancel={handleCancelTransfer}
                       onResend={handleResendTransfer}
+                      onOpenInFolder={
+                        isDesktop ? handleOpenFileInFolder : undefined
+                      }
                     />
                   ))}
                 </div>

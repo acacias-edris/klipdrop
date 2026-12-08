@@ -5,7 +5,6 @@ import {
   isValidRoomCode,
   normalizeRoomCode,
   safeRandomUUID,
-  type ControlMessage,
 } from "@klipdrop/protocol";
 import type {
   ClipboardItem,
@@ -21,21 +20,20 @@ import {
   INITIAL_DEVICES,
   INITIAL_TRANSFERS,
 } from "../data/mockWorkspace";
-import {
-  detectLocalDeviceMeta,
-  getOrCreateIdentity,
-  setPeerTrusted,
-  type LocalIdentity,
-} from "../services/identity";
-import { buildQrMatrix } from "../services/qr";
+import { detectLocalDeviceMeta } from "../services/identity";
 import {
   getDirectOnlyLargeFiles,
   getRelayRemainingMb,
   setDirectOnlyLargeFiles,
 } from "../services/relay-budget";
-import { RtcManager } from "../services/rtc-manager";
-import { sha256TextHex } from "../services/sha256";
-import { formatBytes, TransferEngine } from "../services/transfer-engine";
+import { buildQrMatrix } from "../services/qr";
+import { formatBytes } from "../services/transfer-engine";
+import {
+  createTransportAdapter,
+  isTauriRuntime,
+  type PendingFileOffer,
+  type TransportAdapter,
+} from "../services/transport";
 
 export function detectClipKind(value: string): ClipboardKind {
   const trimmed = value.trim();
@@ -53,14 +51,16 @@ function persistActiveRoom(code: string): void {
   } catch {
     // Ignore storage errors in restricted browsing contexts
   }
-  try {
-    const url = new URL(window.location.href);
-    if (normalizeRoomCode(url.searchParams.get("room") ?? "") !== code) {
-      url.searchParams.set("room", code);
-      window.history.replaceState({}, "", url.toString());
+  if (!isTauriRuntime()) {
+    try {
+      const url = new URL(window.location.href);
+      if (normalizeRoomCode(url.searchParams.get("room") ?? "") !== code) {
+        url.searchParams.set("room", code);
+        window.history.replaceState({}, "", url.toString());
+      }
+    } catch {
+      // Ignore history API errors
     }
-  } catch {
-    // Ignore history API errors
   }
 }
 
@@ -95,9 +95,13 @@ function parseInitialParams(): {
   return { demoMode, guestParam, initialRoom: generateRoomCode() };
 }
 
-export function useKlipDropEngine(clipboardPaused: boolean) {
+export function useKlipDropEngine(
+  clipboardPaused: boolean,
+  onSyncClipboardPaused?: (paused: boolean) => void
+) {
   const initial = useMemo(parseInitialParams, []);
   const { demoMode, guestParam } = initial;
+  const isDesktop = isTauriRuntime();
 
   const [roomCode, setRoomCode] = useState(initial.initialRoom);
   const [guestModeActive, setGuestModeActive] = useState(guestParam);
@@ -127,6 +131,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
   const [transfers, setTransfers] = useState<TransferItem[]>(() =>
     demoMode ? INITIAL_TRANSFERS : []
   );
+  const [pendingOffers, setPendingOffers] = useState<PendingFileOffer[]>([]);
   const [targetDeviceId, setTargetDeviceId] = useState(() =>
     demoMode ? "dev-pixel-9" : ""
   );
@@ -140,17 +145,29 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
   const [pendingFilesCount, setPendingFilesCount] = useState(0);
   const [hasRemoteHistory, setHasRemoteHistory] = useState(false);
 
-  const rtcRef = useRef<RtcManager | null>(null);
-  const engineRef = useRef<TransferEngine | null>(null);
-  const identityRef = useRef<LocalIdentity | null>(null);
+  const transportRef = useRef<TransportAdapter | null>(null);
   const lastTargetPeerIdRef = useRef<string>("");
   const pausedRef = useRef(clipboardPaused);
   const guestActiveRef = useRef(guestModeActive);
+  const syncPausedCbRef = useRef(onSyncClipboardPaused);
   pausedRef.current = clipboardPaused;
   guestActiveRef.current = guestModeActive;
+  syncPausedCbRef.current = onSyncClipboardPaused;
+
   if (targetDeviceId) {
     lastTargetPeerIdRef.current = targetDeviceId;
+    if (transportRef.current && "setTargetPeerId" in transportRef.current) {
+      (
+        transportRef.current as TransportAdapter & {
+          setTargetPeerId: (id: string) => void;
+        }
+      ).setTargetPeerId(targetDeviceId);
+    }
   }
+
+  useEffect(() => {
+    void transportRef.current?.setClipboardPaused(clipboardPaused);
+  }, [clipboardPaused]);
 
   useEffect(() => {
     if (demoMode) return;
@@ -158,106 +175,98 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
     let disposed = false;
 
     const boot = async () => {
-      const identity = await getOrCreateIdentity(guestParam);
-      if (disposed) return;
-      identityRef.current = identity;
-      setLocalPublicKey(identity.publicKeyB64Url);
-      setThisDeviceName(identity.deviceName);
-
-      const upsertTransfer = (item: TransferItem) => {
-        setTransfers((prev) => {
-          const idx = prev.findIndex((tx) => tx.id === item.id);
-          if (idx === -1) return [item, ...prev];
-          const next = [...prev];
-          next[idx] = item;
-          return next;
-        });
-      };
-
-      let engine: TransferEngine;
-      const rtc = new RtcManager(identity, {
-        onPeersChanged: (nextPeers) => {
-          setDevices(nextPeers);
-          const firstRemote = nextPeers.find((p) => !p.isThisDevice);
-          if (firstRemote) {
-            setHasRemoteHistory(true);
-          }
-          setTargetDeviceId((prev) => {
-            if (prev && nextPeers.some((p) => !p.isThisDevice && p.id === prev)) {
-              return prev;
+      const adapter = await createTransportAdapter(
+        {
+          onIdentityReady: (identity) => {
+            if (disposed) return;
+            setLocalPublicKey(identity.publicKeyB64Url);
+            setThisDeviceName(identity.deviceName);
+          },
+          onRoomReady: (nextCode) => {
+            if (disposed) return;
+            setRoomCode(nextCode);
+          },
+          onPeersChanged: (nextPeers) => {
+            if (disposed) return;
+            setDevices(nextPeers);
+            const firstRemote = nextPeers.find((p) => !p.isThisDevice);
+            if (firstRemote) {
+              setHasRemoteHistory(true);
             }
-            return firstRemote?.id ?? "";
-          });
-        },
-        onPeerChannelsReady: (peerId) => {
-          engine.flushPendingFiles(peerId);
-        },
-        onControlMessage: (fromPeerId, meta, path, _trusted, msg: ControlMessage) => {
-          if (msg.type === "guest_drop_mode") {
-            if (msg.enabled && !msg.clipboardVisible) {
+            setTargetDeviceId((prev) => {
+              if (prev && nextPeers.some((p) => !p.isThisDevice && p.id === prev)) {
+                return prev;
+              }
+              return firstRemote?.id ?? "";
+            });
+          },
+          onClipboardItem: (item) => {
+            if (disposed || pausedRef.current || guestActiveRef.current) return;
+            setClips((prev) => [item, ...prev]);
+          },
+          onTransferUpsert: (item, savedPath) => {
+            if (disposed) return;
+            const merged: TransferItem = savedPath ? { ...item, savedPath } : item;
+            setTransfers((prev) => {
+              const idx = prev.findIndex((tx) => tx.id === merged.id);
+              if (idx === -1) return [merged, ...prev];
+              const next = [...prev];
+              next[idx] = merged;
+              return next;
+            });
+          },
+          onFileOfferReceived: (offer) => {
+            if (disposed) return;
+            setPendingOffers((prev) => {
+              if (
+                prev.some(
+                  (o) =>
+                    o.peerId === offer.peerId &&
+                    o.transferId === offer.transferId
+                )
+              ) {
+                return prev;
+              }
+              return [offer, ...prev];
+            });
+          },
+          onGuestDropModeUpdated: (enabled, clipboardVisible) => {
+            if (disposed) return;
+            if (enabled && !clipboardVisible) {
               setGuestModeActive(true);
               setClips([]);
             }
-            return;
-          }
-          if (msg.type === "clipboard_item") {
-            if (pausedRef.current || guestActiveRef.current) return;
-            if (msg.kind === "image") {
-              engine.handleControlMessage(fromPeerId, meta.deviceName, path, msg);
-              return;
-            }
-            const nextClip: ClipboardItem = {
-              id: msg.itemId,
-              kind: msg.kind,
-              content: msg.text ?? "",
-              sourceDevice: meta.deviceName,
-              sourcePath: path,
-              relativeTime: "Just now",
-              sensitive: msg.sensitive,
-            };
-            setClips((prev) => [nextClip, ...prev]);
-            return;
-          }
-          engine.handleControlMessage(fromPeerId, meta.deviceName, path, msg);
+          },
+          onRelayBudgetChanged: (remaining, cap) => {
+            if (disposed) return;
+            setRelayRemainingMb(remaining);
+            setRelayCapMb(cap);
+          },
+          onPendingQueueChanged: (count) => {
+            if (disposed) return;
+            setPendingFilesCount(count);
+          },
+          onDownloadDirChanged: (dirPath) => {
+            if (disposed) return;
+            setSaveDirName(dirPath);
+          },
+          onClipboardPausedChanged: (paused) => {
+            if (disposed) return;
+            syncPausedCbRef.current?.(paused);
+          },
+          onNotice: (message) => toast(message),
+          onError: (message) => toast.error(message),
         },
-        onDataFrame: (fromPeerId, frame) => {
-          engine.handleDataFrame(fromPeerId, frame);
-        },
-        onNotice: (message) => toast(message),
-        onRelayBudgetChanged: (remaining, cap) => {
-          setRelayRemainingMb(remaining);
-          setRelayCapMb(cap);
-        },
-      });
+        pausedRef.current
+      );
 
-      engine = new TransferEngine(rtc, {
-        onTransferUpsert: upsertTransfer,
-        onInlineImageReceived: (_fromPeerId, deviceName, path, blob) => {
-          if (pausedRef.current || guestActiveRef.current) return;
-          const previewUrl = URL.createObjectURL(blob);
-          const imgClip: ClipboardItem = {
-            id: `clip-img-${Date.now()}`,
-            kind: "image",
-            content: `screenshot_${new Date().toISOString().slice(11, 19).replace(/:/g, "")}.png`,
-            imageCaption: `From ${deviceName}`,
-            imageSizeLabel: formatBytes(blob.size),
-            imagePreviewUrl: previewUrl,
-            sourceDevice: deviceName,
-            sourcePath: path,
-            relativeTime: "Just now",
-          };
-          setClips((prev) => [imgClip, ...prev]);
-        },
-        onPendingQueueChanged: (count) => {
-          setPendingFilesCount(count);
-        },
-        onError: (message) => toast.error(message),
-        onNotice: (message) => toast(message),
-      });
+      if (disposed) {
+        await adapter.disconnect();
+        return;
+      }
 
-      rtcRef.current = rtc;
-      engineRef.current = engine;
-      await rtc.connect(roomCode, guestParam);
+      transportRef.current = adapter;
+      await adapter.start(roomCode, guestParam);
     };
 
     void boot().catch((err) => {
@@ -265,21 +274,19 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
       const detail = err instanceof Error ? err.message : String(err);
       toast.error(`Connection failed: ${detail}`);
     });
+
     return () => {
       disposed = true;
-      rtcRef.current?.disconnect();
-      rtcRef.current = null;
-      engineRef.current = null;
+      const current = transportRef.current;
+      transportRef.current = null;
+      void current?.disconnect();
     };
   }, [demoMode, guestParam, roomCode]);
 
-  const handleToggleGuestDrop = useCallback(
-    (enabled: boolean) => {
-      setGuestDropEnabled(enabled);
-      rtcRef.current?.setHostGuestDropEnabled(enabled);
-    },
-    []
-  );
+  const handleToggleGuestDrop = useCallback((enabled: boolean) => {
+    setGuestDropEnabled(enabled);
+    void transportRef.current?.setHostGuestDropEnabled(enabled);
+  }, []);
 
   const handleJoinRoom = useCallback((nextCode: string) => {
     const clean = normalizeRoomCode(nextCode);
@@ -299,8 +306,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
           if (d.id !== deviceId) return d;
           const nextTrusted = !d.trusted;
           if (!demoMode) {
-            setPeerTrusted(d.id, d.id, d.name, nextTrusted);
-            rtcRef.current?.updatePeerTrust(d.id, nextTrusted);
+            void transportRef.current?.setDeviceTrusted(d.id, d.name, nextTrusted);
           }
           toast(
             nextTrusted
@@ -348,18 +354,52 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
       }
       const peerId =
         targetDevice?.id || lastTargetPeerIdRef.current || "__next_open__";
-      const engine = engineRef.current;
-      if (!engine) {
+      const adapter = transportRef.current;
+      if (!adapter) {
         toast.error("Transfer engine is still initializing");
         return;
       }
-      void engine.sendFiles(peerId, files).catch((err) => {
+      void adapter.sendFiles(peerId, files).catch((err) => {
         console.error("Failed to send files:", err);
         const detail = err instanceof Error ? err.message : String(err);
         toast.error(`File send failed: ${detail}`);
       });
     },
     [demoMode, hasRemoteHistory]
+  );
+
+  const handlePickFiles = useCallback(
+    (targetDevice: PeerDevice | undefined) => {
+      if (demoMode) return;
+      if (!targetDevice) {
+        toast("Pair a device before sending files");
+        return;
+      }
+      const adapter = transportRef.current;
+      if (!adapter?.pickAndSendFiles) return;
+      void adapter.pickAndSendFiles(targetDevice.id).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        toast.error(`File send failed: ${detail}`);
+      });
+    },
+    [demoMode]
+  );
+
+  const handleRespondFileOffer = useCallback(
+    (offer: PendingFileOffer, accept: boolean) => {
+      setPendingOffers((prev) =>
+        prev.filter(
+          (o) => !(o.peerId === offer.peerId && o.transferId === offer.transferId)
+        )
+      );
+      void transportRef.current
+        ?.respondFileOffer?.(offer.peerId, offer.transferId, accept)
+        ?.catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          toast.error(`Offer response failed: ${detail}`);
+        });
+    },
+    []
   );
 
   const pushTextClip = useCallback(
@@ -388,23 +428,13 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
       };
       setClips((prev) => [nextClip, ...prev]);
 
-      if (!demoMode && rtcRef.current) {
-        const byteLength = new TextEncoder().encode(trimmed).byteLength;
-        rtcRef.current.broadcastControl(
-          {
-            type: "clipboard_item",
-            itemId,
-            kind,
-            mime: "text/plain",
-            text: trimmed,
-            imageTransferId: null,
-            byteLength,
-            sha256: sha256TextHex(trimmed),
-            sensitive: kind === "otp",
-            createdAt: Date.now(),
-          },
-          true
-        );
+      if (!demoMode && transportRef.current) {
+        void transportRef.current
+          .sendTextClip(trimmed, kind, kind === "otp")
+          .catch((err) => {
+            const detail = err instanceof Error ? err.message : String(err);
+            toast.error(`Clipboard send failed: ${detail}`);
+          });
       }
       return true;
     },
@@ -428,9 +458,13 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
         relativeTime: "Just now",
       };
       setClips((prev) => [nextClip, ...prev]);
-      if (!demoMode && engineRef.current) {
-        const sent = await engineRef.current.sendInlineImage(file, mime);
-        toast(sent > 0 ? `Synced screenshot to ${sent} peer(s)` : "Added screenshot to scratchpad");
+      if (!demoMode && transportRef.current) {
+        const sent = await transportRef.current.sendImageClip(file, mime);
+        toast(
+          sent > 0
+            ? `Synced screenshot to ${sent} peer(s)`
+            : "Added screenshot to scratchpad"
+        );
       } else {
         toast("Added screenshot to scratchpad");
       }
@@ -438,17 +472,20 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
     [clipboardPaused, demoMode, guestModeActive, thisDeviceName]
   );
 
-  const handleChangePolicy = useCallback((transferId: string, policy: DuplicatePolicy) => {
-    engineRef.current?.updatePolicyForTransfer(transferId, policy);
-    engineRef.current?.setDefaultPolicy(policy);
-    setTransfers((prev) =>
-      prev.map((tx) => (tx.id === transferId ? { ...tx, policy } : tx))
-    );
-  }, []);
+  const handleChangePolicy = useCallback(
+    (transferId: string, policy: DuplicatePolicy) => {
+      void transportRef.current?.updateTransferPolicy(transferId, policy);
+      void transportRef.current?.setDefaultPolicy(policy);
+      setTransfers((prev) =>
+        prev.map((tx) => (tx.id === transferId ? { ...tx, policy } : tx))
+      );
+    },
+    []
+  );
 
   const handleCancelTransfer = useCallback(
     (transferId: string) => {
-      engineRef.current?.cancelTransfer(transferId);
+      void transportRef.current?.cancelTransfer(transferId);
       const target = transfers.find((tx) => tx.id === transferId);
       setTransfers((prev) => prev.filter((tx) => tx.id !== transferId));
       if (target) toast(`Canceled ${target.filename}`);
@@ -476,6 +513,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
   const handleToggleDirectOnly = useCallback((enabled: boolean) => {
     setDirectOnlyState(enabled);
     setDirectOnlyLargeFiles(enabled);
+    void transportRef.current?.setDirectOnlyLargeFiles(enabled);
     toast(
       enabled
         ? "Direct/LAN Only enabled for files >25 MB"
@@ -484,28 +522,40 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
   }, []);
 
   const canPickDirectory =
-    typeof window !== "undefined" && "showDirectoryPicker" in window;
+    isDesktop ||
+    (typeof window !== "undefined" && "showDirectoryPicker" in window);
 
   const handlePickSaveDirectory = useCallback(async () => {
-    if (!canPickDirectory) return;
-    try {
-      const picker = (
-        window as unknown as {
-          showDirectoryPicker: () => Promise<FileSystemDirectoryHandle>;
-        }
-      ).showDirectoryPicker;
-      const dir = await picker();
-      engineRef.current?.setSaveDirectory(dir);
-      setSaveDirName(dir.name);
-      toast(`Streaming incoming files directly to ${dir.name}`);
-    } catch {
-      // User dismissed directory picker
+    const picked = await transportRef.current?.pickSaveDirectory();
+    if (picked) {
+      setSaveDirName(picked);
+      toast(`Saving incoming files directly to ${picked}`);
     }
-  }, [canPickDirectory]);
+  }, []);
+
+  const handleOpenFileInFolder = useCallback((path?: string) => {
+    void transportRef.current?.openFileInFolder?.(path)?.catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      toast.error(`Could not open folder: ${detail}`);
+    });
+  }, []);
+
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    if (transportRef.current?.openExternalUrl) {
+      void transportRef.current.openExternalUrl(url).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        toast.error(`Could not open link: ${detail}`);
+      });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }, []);
 
   const appOrigin =
     (import.meta.env.VITE_APP_URL as string | undefined)?.trim().replace(/\/+$/, "") ||
-    (typeof window !== "undefined" ? window.location.origin : "https://klipdrop.app");
+    (!isDesktop && typeof window !== "undefined"
+      ? window.location.origin
+      : "https://klipdrop.app");
 
   const pairingUrl = localPublicKey
     ? `${appOrigin}/?room=${roomCode}&fp=${encodeURIComponent(localPublicKey)}`
@@ -514,6 +564,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
   const qrMatrix = useMemo(() => buildQrMatrix(pairingUrl), [pairingUrl]);
 
   return {
+    isDesktop,
     demoMode,
     guestModeActive,
     roomCode,
@@ -525,6 +576,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
     devices,
     clips,
     transfers,
+    pendingOffers,
     targetDeviceId,
     setTargetDeviceId,
     directOnlyLargeFiles,
@@ -538,6 +590,8 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
     handleJoinRoom,
     handleToggleTrust,
     handleFilesSelected,
+    handlePickFiles,
+    handleRespondFileOffer,
     pushTextClip,
     pushPastedImage,
     handleChangePolicy,
@@ -545,5 +599,7 @@ export function useKlipDropEngine(clipboardPaused: boolean) {
     handleResendTransfer,
     handleToggleDirectOnly,
     handlePickSaveDirectory,
+    handleOpenFileInFolder,
+    handleOpenExternalUrl,
   };
 }

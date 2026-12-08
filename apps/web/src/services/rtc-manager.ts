@@ -50,7 +50,7 @@ export interface RtcManagerCallbacks {
 
 const DEFAULT_STUN: IceServerEntry[] = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 
-function resolveSignalingEndpoints(): { wsBase: string; httpBase: string } {
+export function resolveSignalingEndpoints(): { wsBase: string; httpBase: string } {
   const configured = (import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim();
   if (configured) {
     const clean = configured.replace(/\/+$/, "");
@@ -58,7 +58,8 @@ function resolveSignalingEndpoints(): { wsBase: string; httpBase: string } {
     const httpBase = clean.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
     return { wsBase, httpBase };
   }
-  const host = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
+  const rawHost = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
+  const host = !rawHost || rawHost === "tauri.localhost" ? "127.0.0.1" : rawHost;
   return {
     wsBase: `ws://${host}:8787`,
     httpBase: `http://${host}:8787`,

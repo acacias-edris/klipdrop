@@ -13,6 +13,7 @@ import type { ClipboardItem, ClipboardKind, ConnectionPath } from "../types";
 export interface ClipboardCardProps {
   item: ClipboardItem;
   onCopy?: (item: ClipboardItem) => void;
+  onOpenUrl?: (url: string) => void;
 }
 
 const KIND_LABELS: Record<ClipboardKind, string> = {
@@ -42,7 +43,7 @@ function KindIcon({ kind }: { kind: ClipboardKind }) {
   }
 }
 
-export function ClipboardCard({ item, onCopy }: ClipboardCardProps) {
+export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -192,7 +193,13 @@ export function ClipboardCard({ item, onCopy }: ClipboardCardProps) {
             href={item.content}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (onOpenUrl) {
+                event.preventDefault();
+                onOpenUrl(item.content);
+              }
+            }}
             className="kd-focus-ring inline-flex min-h-[32px] shrink-0 select-none items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
           >
             <span>Open Link</span>

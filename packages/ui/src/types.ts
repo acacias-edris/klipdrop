@@ -42,4 +42,5 @@ export interface TransferItem {
   policy: DuplicatePolicy;
   targetDevice: string;
   direction: "send" | "receive";
+  savedPath?: string;
 }

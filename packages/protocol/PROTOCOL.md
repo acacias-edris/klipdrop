@@ -400,3 +400,21 @@ Sender                                                    Receiver
      - `skip`: Emits `file_accept { action: "skip" }` + `file_ack { status: "skipped" }`.
      - `rename` (default safe policy): Finds first available `"<stem> (1).<ext>"`, `"<stem> (2).<ext>"`, and sends `file_accept { action: "rename", resolvedName, resumeOffset: 0 }`.
      - `overwrite`: Writes to `<resolvedName>.klipdrop.part` and atomically replaces `<resolvedName>` only after `FLAG_EOF` and `computed_sha256 === offer.sha256` succeed.
+
+---
+
+## 4. Short Authentication String (SAS) Verification
+
+When pairing manually via a 6-character room code (`KLP-742`) without optical QR key pinning, both peers derive a symmetric 6-digit Short Authentication String (SAS) from their wire `publicKey` strings (Base64url) and uppercased colon-hex DTLS fingerprints:
+
+1. Sort `(pubkey_a, pubkey_b)` by UTF-8 byte order (`pk_lo <= pk_hi`).
+2. Sort `(fp_a, fp_b)` by UTF-8 byte order (`fp_lo <= fp_hi`).
+3. Concatenate with `|` (which cannot appear in Base64url or colon-hex fingerprints):
+   `input = "{pk_lo}|{pk_hi}|{fp_lo}|{fp_hi}"`
+4. Compute `digest = SHA-256(utf8(input))`.
+5. Take the big-endian `u32` of `digest[0..4]`, modulo `1_000_000`, zero-padded to 6 digits (`"{:06}"`).
+
+### Canonical Test Vector
+- Inputs: `pubkey_a = "pubkey-bob"`, `pubkey_b = "pubkey-alice"`, `fp_a = "BB:BB:BB"`, `fp_b = "AA:AA:AA"`
+- Sorted input string: `"pubkey-alice|pubkey-bob|AA:AA:AA|BB:BB:BB"`
+- Expected 6-digit SAS: `"316966"` (invariant under swapping `(pubkey_a, pubkey_b)` or `(fp_a, fp_b)`)

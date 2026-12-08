@@ -2,6 +2,7 @@ import {
   File,
   FileArchive,
   FileText,
+  FolderOpen,
   Image as ImageIcon,
   RotateCcw,
   X,
@@ -13,6 +14,7 @@ export interface TransferRowProps {
   onChangePolicy?: (transferId: string, policy: DuplicatePolicy) => void;
   onCancel?: (transferId: string) => void;
   onResend?: (transferId: string) => void;
+  onOpenInFolder?: (path: string) => void;
 }
 
 const POLICY_ORDER: DuplicatePolicy[] = ["skip", "rename", "overwrite"];
@@ -47,6 +49,7 @@ export function TransferRow({
   onChangePolicy,
   onCancel,
   onResend,
+  onOpenInFolder,
 }: TransferRowProps) {
   const isSkipped = transfer.status === "skipped";
   const isActive = transfer.status === "active";
@@ -109,6 +112,21 @@ export function TransferRow({
                   >
                     {POLICY_LABELS[transfer.policy]}
                   </button>
+
+                  {isCompleted &&
+                  transfer.direction === "receive" &&
+                  transfer.savedPath &&
+                  onOpenInFolder ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenInFolder(transfer.savedPath!)}
+                      title="Open in folder"
+                      className="kd-focus-ring inline-flex h-6 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
+                    >
+                      <FolderOpen className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                      <span>Show</span>
+                    </button>
+                  ) : null}
 
                   {isActive && onCancel ? (
                     <button

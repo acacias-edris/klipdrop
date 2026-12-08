@@ -1,0 +1,150 @@
+pub mod clipboard_codec;
+pub mod clipboard_sync;
+pub mod commands;
+pub mod events;
+pub mod state;
+pub mod tray;
+
+use std::sync::Arc;
+
+use klipdrop_core::protocol::{generate_room_code, PeerOs};
+use klipdrop_core::{CoreCommand, KdpEngine, KdpEngineConfig};
+use tauri::{Manager, WindowEvent};
+use tokio::sync::RwLock;
+
+use crate::clipboard_sync::{
+    ClipboardSyncController, TauriClipboardBackend, TauriNotificationBackend,
+};
+use crate::events::spawn_core_event_bridge;
+use crate::state::{
+    default_klipdrop_download_dir, detect_hostname, load_settings, DesktopState, RuntimeSnapshot,
+};
+use crate::tray::setup_tray;
+
+const fn current_peer_os() -> PeerOs {
+    #[cfg(target_os = "windows")]
+    {
+        PeerOs::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PeerOs::Macos
+    }
+    #[cfg(target_os = "linux")]
+    {
+        PeerOs::Linux
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        PeerOs::Linux
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let app_handle = app.handle().clone();
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+            let default_dl = default_klipdrop_download_dir();
+            let os = current_peer_os();
+
+            let (settings, engine_handle) = tauri::async_runtime::block_on(async {
+                let device_name = detect_hostname(os).await;
+                let settings = load_settings(&data_dir, default_dl).await;
+                let _ = tokio::fs::create_dir_all(&settings.download_dir).await;
+
+                let mut config = KdpEngineConfig::new(
+                    data_dir.clone(),
+                    settings.download_dir.clone(),
+                    device_name.clone(),
+                    os,
+                );
+                config.default_policy = settings.duplicate_policy;
+                config.enable_mdns = true;
+
+                let handle = KdpEngine::start(config)
+                    .await
+                    .map_err(|e| format!("failed to start KdpEngine: {e}"))?;
+
+                if settings.direct_only_large_files {
+                    let _ = handle
+                        .cmd_tx
+                        .send(CoreCommand::SetRelayPolicy {
+                            direct_only_large_files: true,
+                        })
+                        .await;
+                }
+
+                Ok::<_, String>((settings, handle))
+            })?;
+
+            let clipboard_sync = Arc::new(ClipboardSyncController::new(settings.clipboard_paused));
+            let _cb_backend = TauriClipboardBackend::new(app_handle.clone(), clipboard_sync.clone());
+            let _notif_backend = TauriNotificationBackend::new(app_handle.clone());
+
+            let initial_room = generate_room_code();
+            let pause_item = setup_tray(app, settings.clipboard_paused)?;
+
+            let event_rx = engine_handle.subscribe();
+            let cmd_tx = engine_handle.cmd_tx.clone();
+            let identity = engine_handle.identity.clone();
+
+            let desktop_state = DesktopState {
+                data_dir,
+                identity: identity.clone(),
+                cmd_tx: cmd_tx.clone(),
+                clipboard_sync: clipboard_sync.clone(),
+                runtime: RwLock::new(RuntimeSnapshot::new(initial_room, settings)),
+                tray_pause_item: std::sync::Mutex::new(Some(pause_item)),
+            };
+            drop(engine_handle);
+
+            app.manage(desktop_state);
+
+            clipboard_sync
+                .clone()
+                .spawn_poller(app_handle.clone(), cmd_tx, identity.device_name);
+
+            spawn_core_event_bridge(app_handle, event_rx);
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_desktop_bootstrap,
+            commands::join_room,
+            commands::send_clipboard_text,
+            commands::send_clipboard_image,
+            commands::offer_files,
+            commands::respond_file_offer,
+            commands::cancel_transfer,
+            commands::set_duplicate_policy,
+            commands::set_relay_policy,
+            commands::set_host_guest_drop_enabled,
+            commands::set_device_trusted,
+            commands::set_clipboard_paused,
+            commands::set_download_dir,
+            commands::pick_download_folder,
+            commands::pick_files,
+            commands::open_file_in_folder,
+            commands::open_external_url,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running KlipDrop desktop application");
+}

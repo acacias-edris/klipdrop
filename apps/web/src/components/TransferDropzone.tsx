@@ -6,12 +6,14 @@ export interface TransferDropzoneProps {
   targetDeviceName: string;
   disabled?: boolean;
   onFilesSelected: (files: File[]) => void;
+  onPickFiles?: () => void;
 }
 
 export function TransferDropzone({
   targetDeviceName,
   disabled = false,
   onFilesSelected,
+  onPickFiles,
 }: TransferDropzoneProps) {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -59,7 +61,13 @@ export function TransferDropzone({
       <button
         type="button"
         disabled={disabled}
-        onClick={() => inputRef.current?.click()}
+        onClick={() => {
+          if (onPickFiles) {
+            onPickFiles();
+          } else {
+            inputRef.current?.click();
+          }
+        }}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}

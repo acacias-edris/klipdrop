@@ -9,6 +9,7 @@ export interface RelayPolicyBarProps {
   saveDirName: string | null;
   canPickDirectory: boolean;
   onPickSaveDirectory: () => void;
+  onOpenSaveFolder?: () => void;
 }
 
 export function RelayPolicyBar({
@@ -19,6 +20,7 @@ export function RelayPolicyBar({
   saveDirName,
   canPickDirectory,
   onPickSaveDirectory,
+  onOpenSaveFolder,
 }: RelayPolicyBarProps) {
   return (
     <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 select-none">
@@ -66,17 +68,31 @@ export function RelayPolicyBar({
 
       {canPickDirectory ? (
         <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-          <span className="truncate text-[12px] text-[var(--text-secondary)]">
+          <span
+            className="truncate text-[12px] text-[var(--text-secondary)]"
+            title={saveDirName ?? undefined}
+          >
             {saveDirName ? `Save folder: ${saveDirName}` : "Save mode: Browser download"}
           </span>
-          <button
-            type="button"
-            onClick={onPickSaveDirectory}
-            className="kd-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
-          >
-            <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>{saveDirName ? "Change" : "Choose Folder"}</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onOpenSaveFolder && saveDirName ? (
+              <button
+                type="button"
+                onClick={onOpenSaveFolder}
+                className="kd-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
+              >
+                <span>Open</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={onPickSaveDirectory}
+              className="kd-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>{saveDirName ? "Change" : "Choose Folder"}</span>
+            </button>
+          </div>
         </div>
       ) : null}
     </div>

@@ -1,0 +1,25 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimum desktop capabilities for tray, clipboard-manager 2.5.x, fs save folder, and notification",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:tray:default",
+    "clipboard-manager:allow-read-text",
+    "clipboard-manager:allow-write-text",
+    "clipboard-manager:allow-write-secret",
+    "clipboard-manager:allow-read-image",
+    "clipboard-manager:allow-write-image",
+    "notification:default",
+    "fs:allow-exists",
+    "fs:allow-mkdir",
+    {
+      "identifier": "fs:scope",
+      "allow": [
+        { "path": "$DOWNLOAD/KlipDrop" },
+        { "path": "$DOWNLOAD/KlipDrop/**" }
+      ]
+    }
+  ]
+}
