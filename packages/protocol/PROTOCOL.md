@@ -9,7 +9,7 @@
 
 ### Transport & Framing Rules
 - **Endpoint:** `wss://<SIGNALING_URL>/ws?room=<ROOM_CODE>&peerId=<PEER_ID>` (or `ws://<LAN_IP>:<PORT>/lan-signal` in offline Native ↔ Native mode).
-- **Room Code Format:** 6 uppercase alphanumeric characters excluding ambiguous glyphs (`0/O`, `1/I/L`), e.g., `KLP742` (hyphen stripped on wire).
+- **Room Code Format:** 6 uppercase alphanumeric characters excluding ambiguous glyphs (`0/O`, `1/I`) using alphabet `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`, e.g., `KLP742` (hyphen stripped on wire).
 - **Max Frame Size:** `32,768` bytes (`32 KiB`). Frames exceeding `32 KiB` are dropped and close the socket with code `1009` (Message Too Big).
 - **Heartbeat:** Client sends raw string `"ping"` every `25,000 ms`; Durable Object responds `"pong"` via `setWebSocketAutoResponse` without waking the hibernated isolate.
 - **Offerer Glare Tie-Breaker:** When two peers meet in a room, the peer with `self.peerId < remote.peerId` (lexicographical ASCII comparison) acts as the **Offerer** and creates both WebRTC DataChannels.
@@ -145,25 +145,23 @@ Broadcast by `RoomBroker` to all connected sockets in the room whenever a peer c
 }
 ```
 
-### 1.6 `turn_credentials` (Edge REST & Optional WS Control Schema)
-Primary retrieval is `POST /api/turn-credentials` (or in-band WS `turn_credentials` request before creating `RTCPeerConnection`).
+### 1.6 `turn_request` & `turn_credentials` (In-Band Authenticated WS TURN Issuance)
+`POST /api/turn-credentials` returns public STUN-only fallback (`stun:stun.cloudflare.com:3478`, `"fallback": "stun-only"`) for unauthenticated bootstrap. Ephemeral Cloudflare TURN credentials (`ttl: 600`) are issued exclusively in-band over the RoomBroker WebSocket after `join_room` completes and at least 2 distinct joined peers are present in the room (max 6 credentials/hour per peer).
 
-**Request:**
+**Request (`turn_request`, Client → Signaling Broker):**
 ```json
 {
   "v": 1,
-  "type": "turn_credentials",
+  "type": "turn_request",
   "room": "KLP742",
   "from": "KD-9F2A-7C14-B80E",
   "to": null,
   "ts": 1796736000010,
-  "payload": {
-    "ttl": 3600
-  }
+  "payload": {}
 }
 ```
 
-**Response:**
+**Response (`turn_credentials`, Signaling Broker → Client):**
 ```json
 {
   "v": 1,
@@ -173,7 +171,7 @@ Primary retrieval is `POST /api/turn-credentials` (or in-band WS `turn_credentia
   "to": "KD-9F2A-7C14-B80E",
   "ts": 1796736000045,
   "payload": {
-    "ttl": 3600,
+    "ttl": 600,
     "relayCapMb": 1024,
     "iceServers": [
       {
@@ -195,6 +193,26 @@ Primary retrieval is `POST /api/turn-credentials` (or in-band WS `turn_credentia
         "credential": "<ephemeral-password>"
       }
     ]
+  }
+}
+```
+
+---
+
+### 1.7 `welcome` (Signaling Broker → Client on WebSocket Upgrade)
+Sent by `RoomBroker` immediately upon WebSocket accept to deliver a single-peer `resumeToken` used to authenticate reconnects for the same `peerId` (clients pass `&resumeToken=<token>` on reconnect; mismatches return HTTP `409 Conflict`).
+
+```json
+{
+  "v": 1,
+  "type": "welcome",
+  "room": "KLP742",
+  "from": "broker",
+  "to": "KD-9F2A-7C14-B80E",
+  "ts": 1796736000005,
+  "payload": {
+    "peerId": "KD-9F2A-7C14-B80E",
+    "resumeToken": "550e8400-e29b-41d4-a716-446655440000"
   }
 }
 ```

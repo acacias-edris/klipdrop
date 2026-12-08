@@ -678,3 +678,138 @@ fn relay_path_classification_and_budget_guardrails() {
         Err(CoreError::RelayCapExceeded)
     ));
 }
+
+#[tokio::test]
+async fn cloudflare_signaling_tolerates_unknown_frames_emits_peer_joined_and_sends_offer() {
+    let dir = TempDir::new().unwrap();
+    let dl = TempDir::new().unwrap();
+    let id = LocalIdentity::load_or_create(dir.path(), "Desktop-Host".to_owned(), PeerOs::Linux)
+        .unwrap();
+    let trust = TrustedDeviceStore::load(dir.path()).unwrap();
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    let mut mgr = PeerManager::new(
+        id.clone(),
+        trust,
+        RelayBudgetStore::in_memory(),
+        dl.path().to_path_buf(),
+        DuplicatePolicy::Rename,
+        ev_tx,
+        loopback_options(),
+    );
+
+    let remote_peer_id = "KD-FFFF-FFFF-FFFE".to_owned();
+    assert!(
+        id.device_id < remote_peer_id,
+        "expected random test device_id {} to sort before {}",
+        id.device_id,
+        remote_peer_id
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_base = format!("ws://{addr}");
+    let http_base = format!("http://{addr}");
+
+    let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<String>();
+    let (ws_accept_count_tx, mut ws_accept_count_rx) = mpsc::unbounded_channel::<()>();
+
+    let remote_for_srv = remote_peer_id.clone();
+    let broker_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let _ = ws_accept_count_tx.send(());
+            let (mut write, mut read) = ws.split();
+            let offer_tx = offer_tx.clone();
+            let remote_id = remote_for_srv.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(WsMessage::Text(text))) = read.next().await {
+                    if text == "ping" {
+                        let _ = write.send(WsMessage::Text("pong".into())).await;
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "join_room" {
+                        // Send unknown message type and non-fatal malformed JSON first.
+                        let _ = write
+                            .send(WsMessage::Text(
+                                r#"{"v":1,"type":"unsupported_future_event","room":"KLP742","from":"broker","to":null,"ts":1,"payload":{}}"#.into(),
+                            ))
+                            .await;
+                        let _ = write
+                            .send(WsMessage::Text("{bad json".into()))
+                            .await;
+
+                        let local_peer = val.get("payload").cloned().unwrap();
+                        let remote_peer = serde_json::json!({
+                            "peerId": remote_id,
+                            "deviceName": "Android Chrome",
+                            "os": "android",
+                            "publicKey": "",
+                            "guestMode": false
+                        });
+                        let joined = serde_json::json!({
+                            "v": 1,
+                            "type": "peer_joined",
+                            "room": "KLP742",
+                            "from": "broker",
+                            "to": null,
+                            "ts": 1733691696123u64,
+                            "payload": {
+                                "peer": remote_peer,
+                                "roster": [local_peer, remote_peer]
+                            }
+                        });
+                        let _ = write.send(WsMessage::Text(joined.to_string().into())).await;
+                    } else if kind == "sdp_offer" {
+                        let _ = offer_tx.send(text.to_string());
+                    }
+                }
+            });
+        }
+    });
+
+    mgr.connect_cloudflare(ws_base, http_base, "KLP742".to_owned(), false)
+        .await
+        .unwrap();
+
+    // Must open WebSocket once without tearing down on unknown/malformed frames.
+    tokio::time::timeout(Duration::from_secs(5), ws_accept_count_rx.recv())
+        .await
+        .expect("WS accepted")
+        .unwrap();
+
+    // PeerJoined must surface immediately before DTLS/DataChannels finish.
+    let joined_ev = recv_matching(&mut ev_rx, 10, |ev| {
+        matches!(ev, CoreEvent::PeerJoined { peer_id, .. } if peer_id == &remote_peer_id)
+    })
+    .await;
+    assert!(matches!(
+        joined_ev,
+        CoreEvent::PeerJoined { peer_id, .. } if peer_id == remote_peer_id
+    ));
+
+    // Offerer must emit sdp_offer over the same WS connection.
+    let offer_json = tokio::time::timeout(Duration::from_secs(10), offer_rx.recv())
+        .await
+        .expect("received sdp_offer from desktop Offerer")
+        .unwrap();
+    let parsed_offer: SignalingMessage = serde_json::from_str(&offer_json).unwrap();
+    assert_eq!(parsed_offer.to.as_deref(), Some(remote_peer_id.as_str()));
+    assert!(matches!(parsed_offer.body, SignalingBody::SdpOffer(_)));
+
+    // Confirm no spurious reconnect happened after receiving unknown/malformed frames.
+    let extra_accept =
+        tokio::time::timeout(Duration::from_millis(700), ws_accept_count_rx.recv()).await;
+    assert!(
+        extra_accept.is_err(),
+        "signaling WS must stay open without reconnecting on unknown message types"
+    );
+
+    mgr.shutdown().await;
+    broker_task.abort();
+}

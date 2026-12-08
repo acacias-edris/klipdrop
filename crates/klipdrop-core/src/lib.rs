@@ -127,6 +127,15 @@ pub enum CoreEvent {
         room_code: String,
     },
     PeerDiscoveredLan(DiscoveredLanPeer),
+    PeerJoined {
+        peer_id: String,
+        device_name: String,
+        os: PeerOs,
+        public_key: String,
+        path: ConnectionPath,
+        trusted: bool,
+        is_guest: bool,
+    },
     PeerConnected {
         peer_id: String,
         device_name: String,
@@ -321,13 +330,17 @@ impl KdpEngine {
                                     .map(|r| normalize_room_code(&r))
                                     .filter(|r| !r.is_empty())
                                     .unwrap_or_else(generate_room_code);
+                                eprintln!("[klipdrop] CoreCommand::CreateRoom room={code} ws_base={ws_base} http_base={http_base} guest={guest_mode}");
                                 if let Err(e) = peer_mgr.connect_cloudflare(ws_base, http_base, code, guest_mode).await {
+                                    eprintln!("[klipdrop] CreateRoom failed: {e}");
                                     let _ = events_loop_tx.send(CoreEvent::Error(e.to_string()));
                                 }
                             }
                             CoreCommand::JoinRoom { room_code, ws_base, http_base, guest_mode } => {
                                 let code = normalize_room_code(&room_code);
+                                eprintln!("[klipdrop] CoreCommand::JoinRoom room={code} ws_base={ws_base} http_base={http_base} guest={guest_mode}");
                                 if let Err(e) = peer_mgr.connect_cloudflare(ws_base, http_base, code, guest_mode).await {
+                                    eprintln!("[klipdrop] JoinRoom failed: {e}");
                                     let _ = events_loop_tx.send(CoreEvent::Error(e.to_string()));
                                 }
                             }

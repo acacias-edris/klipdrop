@@ -118,6 +118,10 @@ export class RtcManager {
   private hostGuestDropEnabled = false;
   private iceServers: IceServerEntry[] = DEFAULT_STUN;
   private relayCapMb = RELAY_DAILY_LIMIT_MB;
+  private turnRefreshTimer: number | null = null;
+  private turnRequestedForRoom = false;
+  private turnPendingResolvers: Array<() => void> = [];
+  private resumeToken: string | null = null;
 
   constructor(identity: LocalIdentity, callbacks: RtcManagerCallbacks) {
     this.identity = identity;
@@ -136,6 +140,9 @@ export class RtcManager {
     this.hostGuestDropEnabled = enabled;
     if (enabled) {
       for (const session of this.sessions.values()) {
+        if (!session.trusted) {
+          session.isGuestPeer = true;
+        }
         if (session.isGuestPeer) {
           this.sendControl(session.meta.peerId, {
             type: "guest_drop_mode",
@@ -146,7 +153,18 @@ export class RtcManager {
           });
         }
       }
+      this.emitPeers();
     }
+  }
+
+  isPeerGuest(peerId: string): boolean {
+    const s = this.sessions.get(peerId);
+    if (!s) return this.hostGuestDropEnabled;
+    return s.isGuestPeer || (this.hostGuestDropEnabled && !s.trusted);
+  }
+
+  getPeerPublicKey(peerId: string): string | null {
+    return this.sessions.get(peerId)?.meta.publicKey ?? null;
   }
 
   getPeerSessionInfo(peerId: string): {
@@ -180,6 +198,9 @@ export class RtcManager {
   updatePeerTrust(peerId: string, trusted: boolean): void {
     const session = this.sessions.get(peerId);
     if (!session) return;
+    if (trusted && (session.isGuestPeer || (this.hostGuestDropEnabled && !session.trusted))) {
+      return;
+    }
     session.trusted = trusted;
     this.emitPeers();
   }
@@ -190,6 +211,9 @@ export class RtcManager {
     this.reconnectAttempt = 0;
     this.roomCode = roomCode;
     this.localGuestMode = guestMode;
+    this.turnRequestedForRoom = false;
+    this.resumeToken = null;
+    this.clearTurnTimers();
 
     const { wsBase, httpBase } = resolveSignalingEndpoints();
     this.wsBase = wsBase;
@@ -207,6 +231,9 @@ export class RtcManager {
   disconnect(): void {
     this.manuallyDisconnected = true;
     this.detachLifecycleListeners();
+    this.clearTurnTimers();
+    this.turnRequestedForRoom = false;
+    this.resumeToken = null;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -242,9 +269,13 @@ export class RtcManager {
       return;
     }
 
+    const guestSuffix = this.localGuestMode ? "&guest=1" : "";
+    const resumeSuffix = this.resumeToken
+      ? `&resumeToken=${encodeURIComponent(this.resumeToken)}`
+      : "";
     const wsUrl = `${this.wsBase}/ws?room=${encodeURIComponent(this.roomCode)}&peerId=${encodeURIComponent(
       this.identity.deviceId
-    )}`;
+    )}${guestSuffix}${resumeSuffix}`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
@@ -364,8 +395,8 @@ export class RtcManager {
     let sent = 0;
     const encoded = encodeControlMessage(message);
     for (const session of this.sessions.values()) {
-      if (skipGuests && (session.isGuestPeer || this.hostGuestDropEnabled)) {
-        if (session.isGuestPeer) continue;
+      if (skipGuests && (session.isGuestPeer || (this.hostGuestDropEnabled && !session.trusted))) {
+        continue;
       }
       if (session.controlChannel?.readyState === "open") {
         session.controlChannel.send(encoded);
@@ -407,16 +438,129 @@ export class RtcManager {
     }
   }
 
+  private clearTurnTimers(): void {
+    if (this.turnRefreshTimer !== null) {
+      window.clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = null;
+    }
+    while (this.turnPendingResolvers.length > 0) {
+      const resolve = this.turnPendingResolvers.shift();
+      resolve?.();
+    }
+  }
+
+  private hasTurnServer(servers: IceServerEntry[]): boolean {
+    return servers.some((entry) => {
+      const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+      return urls.some((u) => /^turns?:/i.test(u));
+    });
+  }
+
+  private sendTurnRequest(): void {
+    if (this.manuallyDisconnected || !this.roomCode || this.ws?.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    this.sendSignal({
+      v: PROTOCOL_VERSION,
+      type: "turn_request",
+      room: this.roomCode,
+      from: this.identity.deviceId,
+      to: null,
+      ts: Date.now(),
+      payload: {},
+    });
+  }
+
+  private async requestTurnCredentialsAndWait(timeoutMs = 1500): Promise<void> {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    this.turnRequestedForRoom = true;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      this.turnPendingResolvers.push(done);
+      this.sendTurnRequest();
+    });
+  }
+
+  private applyTurnCredentials(payload: TurnCredentialsResponse): void {
+    while (this.turnPendingResolvers.length > 0) {
+      const resolve = this.turnPendingResolvers.shift();
+      resolve?.();
+    }
+
+    this.relayCapMb = payload.relayCapMb || RELAY_DAILY_LIMIT_MB;
+    const rawServers =
+      Array.isArray(payload.iceServers) && payload.iceServers.length > 0
+        ? payload.iceServers
+        : DEFAULT_STUN;
+    const blockTurn =
+      getDirectOnlyLargeFiles() || getRelayRemainingMb(this.relayCapMb) <= 0;
+    const effective = blockTurn ? stripTurnServers(rawServers) : rawServers;
+    this.iceServers = effective.length > 0 ? effective : DEFAULT_STUN;
+
+    for (const session of this.sessions.values()) {
+      try {
+        session.pc.setConfiguration({
+          iceServers: this.iceServers as RTCIceServer[],
+        });
+      } catch {
+        // Ignore if peer connection is already closing
+      }
+    }
+
+    if (this.turnRefreshTimer !== null) {
+      window.clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = null;
+    }
+
+    if (this.hasTurnServer(this.iceServers) && !this.manuallyDisconnected) {
+      const ttlSec = typeof payload.ttl === "number" && payload.ttl > 0 ? payload.ttl : 600;
+      const refreshMs = Math.max(15, Math.floor(ttlSec * 0.8)) * 1000;
+      this.turnRefreshTimer = window.setTimeout(() => {
+        this.turnRefreshTimer = null;
+        this.sendTurnRequest();
+      }, refreshMs);
+    }
+
+    this.callbacks.onRelayBudgetChanged(
+      getRelayRemainingMb(this.relayCapMb),
+      this.relayCapMb
+    );
+  }
+
   private async handleSignal(msg: SignalingMessage): Promise<void> {
     switch (msg.type) {
+      case "welcome": {
+        if (msg.payload?.resumeToken) {
+          this.resumeToken = msg.payload.resumeToken;
+        }
+        break;
+      }
       case "peer_joined": {
-        const selfJoined = msg.payload.peer.peerId === this.identity.deviceId;
+        const joinedId = msg.payload.peer.peerId;
+        const selfJoined = joinedId === this.identity.deviceId;
+        if (
+          msg.payload.roster.length >= 2 &&
+          !this.turnRequestedForRoom &&
+          !getDirectOnlyLargeFiles() &&
+          getRelayRemainingMb(this.relayCapMb) > 0
+        ) {
+          await this.requestTurnCredentialsAndWait(1500);
+        }
         for (const peer of msg.payload.roster) {
           if (peer.peerId === this.identity.deviceId) continue;
           const existing = this.sessions.get(peer.peerId);
+          const peerRejoined = joinedId === peer.peerId;
           const needsRefresh =
             existing &&
-            (existing.pc.connectionState === "failed" ||
+            (peerRejoined ||
+              existing.pc.connectionState === "failed" ||
               existing.pc.connectionState === "closed" ||
               existing.pc.connectionState === "disconnected" ||
               (selfJoined &&
@@ -430,6 +574,10 @@ export class RtcManager {
           }
         }
         this.emitPeers();
+        break;
+      }
+      case "turn_credentials": {
+        this.applyTurnCredentials(msg.payload);
         break;
       }
       case "peer_left": {
@@ -475,6 +623,12 @@ export class RtcManager {
         break;
       }
       case "error": {
+        if (msg.payload.code === "turn_denied" || msg.payload.code === "turn_rate_limited") {
+          while (this.turnPendingResolvers.length > 0) {
+            const resolve = this.turnPendingResolvers.shift();
+            resolve?.();
+          }
+        }
         this.callbacks.onNotice(msg.payload.message);
         break;
       }
@@ -486,15 +640,17 @@ export class RtcManager {
       iceServers: this.iceServers as RTCIceServer[],
     });
 
+    const initialTrusted = isPeerTrusted(meta.publicKey);
+    const isGuestPeer = meta.guestMode || (this.hostGuestDropEnabled && !initialTrusted);
     const session: PeerSession = {
       meta,
       pc,
       controlChannel: null,
       dataChannel: null,
       path: "p2p",
-      trusted: isPeerTrusted(meta.publicKey),
+      trusted: isGuestPeer ? false : initialTrusted,
       verified: false,
-      isGuestPeer: meta.guestMode,
+      isGuestPeer,
       pendingIce: [],
       lastPairBytes: 0,
       makingOffer: false,
@@ -646,7 +802,20 @@ export class RtcManager {
         os: msg.os as PeerOs,
         publicKey: msg.publicKey,
       };
-      session.trusted = isPeerTrusted(msg.publicKey);
+      const inStore = isPeerTrusted(msg.publicKey);
+      if (this.hostGuestDropEnabled && !inStore) {
+        session.isGuestPeer = true;
+      }
+      session.trusted = !session.isGuestPeer && ok && inStore;
+      if (!this.localGuestMode && session.isGuestPeer) {
+        this.sendControl(session.meta.peerId, {
+          type: "guest_drop_mode",
+          enabled: true,
+          maxFiles: 50,
+          maxTotalBytes: 536_870_912,
+          clipboardVisible: false,
+        });
+      }
       this.emitPeers();
       this.maybeNotifyPeerReady(session);
       return;
@@ -795,6 +964,7 @@ export class RtcManager {
         name: session.meta.deviceName,
         os: session.meta.os,
         path: session.path,
+        isGuest: session.isGuestPeer,
         trusted: session.trusted,
         ...(session.path === "relay"
           ? { relayRemainingMb: remainingMb, relayCapMb: this.relayCapMb }

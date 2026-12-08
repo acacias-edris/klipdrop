@@ -8,7 +8,7 @@ use klipdrop_core::protocol::{
 };
 use klipdrop_core::transfer::{
     sha256_bytes_hex, sha256_file_async, stream_file_frames, CancelFlag, DataChannelSink,
-    FileOfferInfo, IncomingTransferManager,
+    FileOfferInfo, IncomingTransferManager, OfferGateResult,
 };
 use klipdrop_core::CoreError;
 use tempfile::TempDir;
@@ -545,4 +545,171 @@ async fn zero_byte_file_and_abort_cleanup() {
     assert!(!dst_dir.path().join("aborted.bin.klipdrop.part").exists());
     assert!(!dst_dir.path().join("aborted.bin.klipdrop.meta").exists());
     assert!(!dst_dir.path().join("aborted.bin").exists());
+}
+
+#[tokio::test]
+async fn rejects_traversal_reserved_bidi_depth_and_symlink_escape() {
+    let outer = TempDir::new().unwrap();
+    let download_root = outer.path().join("downloads");
+    tokio::fs::create_dir_all(&download_root).await.unwrap();
+
+    let mut mgr =
+        IncomingTransferManager::new(download_root.clone(), DuplicatePolicy::Rename, None);
+
+    let deep_17 = (0..16).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/") + "/file.txt";
+    let rejected_paths = vec![
+        "../../.bashrc",
+        "../../outside_dir/x.txt",
+        "a/../../b",
+        "/etc/passwd",
+        r"foo\..\bar",
+        "C:evil.txt",
+        "report.txt:ads",
+        "a\0b",
+        "NUL.txt",
+        "com3.log",
+        "a//b",
+        "a/./b",
+        "x.klipdrop.meta",
+        "invoice\u{202E}fdp.exe",
+        deep_17.as_str(),
+    ];
+
+    for (idx, raw_path) in rejected_paths.iter().enumerate() {
+        let tid = 100 + idx as u32;
+        let resp = mgr
+            .handle_file_offer(
+                "peer-evil",
+                false,
+                FileOfferInfo {
+                    transfer_id: tid,
+                    batch_id: "evil".to_owned(),
+                    rel_path: (*raw_path).to_owned(),
+                    size: 12,
+                    mime: "text/plain".to_owned(),
+                    sha256: "0".repeat(64),
+                    mtime_ms: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.len(), 1, "expected single error ack for {raw_path:?}");
+        assert!(
+            matches!(
+                resp[0],
+                ControlMessage::FileAck {
+                    status: FileAckStatus::Error,
+                    error: Some(ref e),
+                    ..
+                } if e == "invalid_path"
+            ),
+            "expected invalid_path for {raw_path:?}, got {:?}",
+            resp[0]
+        );
+    }
+
+    assert!(
+        !outer.path().join("outside_dir").exists(),
+        "rejected offers must not create directories outside download root"
+    );
+    assert!(!outer.path().join(".bashrc").exists());
+
+    // Pre-existing symlinked subfolder inside download_root must be rejected.
+    #[cfg(unix)]
+    {
+        let escape_target = outer.path().join("escape_target");
+        tokio::fs::create_dir_all(&escape_target).await.unwrap();
+        std::os::unix::fs::symlink(&escape_target, download_root.join("linked_sub")).unwrap();
+
+        let resp = mgr
+            .handle_file_offer(
+                "peer-evil",
+                false,
+                FileOfferInfo {
+                    transfer_id: 200,
+                    batch_id: "evil".to_owned(),
+                    rel_path: "linked_sub/pwn.txt".to_owned(),
+                    size: 5,
+                    mime: "text/plain".to_owned(),
+                    sha256: "0".repeat(64),
+                    mtime_ms: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp[0],
+            ControlMessage::FileAck {
+                status: FileAckStatus::Error,
+                error: Some(ref e),
+                ..
+            } if e == "invalid_path"
+        ));
+        assert!(!escape_target.join("pwn.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn trusted_peer_dotfiles_and_executables_require_manual_approval() {
+    let dir = TempDir::new().unwrap();
+    let mut mgr = IncomingTransferManager::new(dir.path().to_path_buf(), DuplicatePolicy::Rename, None);
+
+    for (idx, risky) in [".bashrc", "sub/.ssh/authorized_keys", "evil.desktop", "run.sh"]
+        .iter()
+        .enumerate()
+    {
+        let tid = 300 + idx as u32;
+        let decision = mgr.gate_incoming_offer(
+            "trusted-peer",
+            "Trusted-Box",
+            true,
+            false,
+            true,
+            FileOfferInfo {
+                transfer_id: tid,
+                batch_id: "b1".to_owned(),
+                rel_path: (*risky).to_owned(),
+                size: 16,
+                mime: "text/plain".to_owned(),
+                sha256: "0".repeat(64),
+                mtime_ms: 1,
+            },
+        );
+        assert_eq!(
+            decision,
+            OfferGateResult::QueuePending {
+                clean_rel: (*risky).to_owned()
+            },
+            "expected pending approval for {risky:?}"
+        );
+        assert!(
+            mgr.take_pending_offer("trusted-peer", tid).is_some(),
+            "pending offer must be queued for {risky:?}"
+        );
+    }
+
+    let safe = mgr.gate_incoming_offer(
+        "trusted-peer",
+        "Trusted-Box",
+        true,
+        false,
+        true,
+        FileOfferInfo {
+            transfer_id: 399,
+            batch_id: "b1".to_owned(),
+            rel_path: "photos/vacation.jpg".to_owned(),
+            size: 16,
+            mime: "image/jpeg".to_owned(),
+            sha256: "0".repeat(64),
+            mtime_ms: 1,
+        },
+    );
+    assert_eq!(
+        safe,
+        OfferGateResult::AutoAccept {
+            clean_rel: "photos/vacation.jpg".to_owned()
+        }
+    );
 }

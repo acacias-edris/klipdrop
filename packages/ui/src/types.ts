@@ -14,6 +14,7 @@ export interface PeerDevice {
   os: DeviceOs;
   path: ConnectionPath;
   isThisDevice?: boolean;
+  isGuest?: boolean;
   trusted: boolean;
   relayRemainingMb?: number;
   relayCapMb?: number;
@@ -30,6 +31,8 @@ export interface ClipboardItem {
   imageCaption?: string;
   imageSizeLabel?: string;
   sensitive?: boolean;
+  masked?: boolean;
+  expiresAt?: number;
 }
 
 export interface TransferItem {

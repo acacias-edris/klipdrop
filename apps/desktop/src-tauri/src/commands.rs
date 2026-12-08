@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -6,22 +7,27 @@ use klipdrop_core::protocol::{
     normalize_room_code, ClipboardKind, DuplicatePolicy,
 };
 use klipdrop_core::CoreCommand;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
 use crate::state::{
     save_settings, DesktopBootstrapDto, DesktopIdentityDto, DesktopPeer, DesktopState,
-    DesktopUiEvent,
+    DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL,
 };
 use crate::tray::pause_menu_label;
 
-pub fn is_allowed_external_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !trimmed.chars().any(char::is_control)
+pub fn is_allowed_external_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
 #[tauri::command]
@@ -63,6 +69,9 @@ pub async fn join_room(
     if normalized.is_empty() {
         return Err("invalid room code".to_owned());
     }
+    eprintln!(
+        "[klipdrop] tauri command join_room room={normalized} guest={guest_mode} ws_base={ws_base} http_base={http_base}"
+    );
     {
         let mut rt = state.runtime.write().await;
         rt.room_code = normalized.clone();
@@ -85,12 +94,37 @@ pub async fn join_room(
 #[tauri::command]
 pub async fn send_clipboard_text(
     state: State<'_, DesktopState>,
+    app: AppHandle,
     text: String,
     kind: ClipboardKind,
     sensitive: bool,
+    item_id: Option<String>,
 ) -> Result<(), String> {
     if state.clipboard_sync.is_paused() {
         return Err("clipboard sync is paused".to_owned());
+    }
+    if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+        state.runtime.write().await.store_clipboard_item(
+            id.clone(),
+            StoredClipboardItem {
+                kind,
+                text: Some(text.clone()),
+                image_png: None,
+                sensitive,
+                created_at: Instant::now(),
+            },
+        );
+        if sensitive {
+            let app_cleanup = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(SENSITIVE_ITEM_TTL).await;
+                if let Some(st) = app_cleanup.try_state::<DesktopState>() {
+                    let mut rt = st.runtime.write().await;
+                    rt.clipboard_items.remove(&id);
+                    rt.prune_expired_sensitive(Instant::now());
+                }
+            });
+        }
     }
     state.clipboard_sync.suppress_text(&text);
     state
@@ -107,10 +141,47 @@ pub async fn send_clipboard_text(
 }
 
 #[tauri::command]
+pub async fn copy_item(
+    state: State<'_, DesktopState>,
+    app: AppHandle,
+    item_id: String,
+) -> Result<(), String> {
+    let item = {
+        let mut rt = state.runtime.write().await;
+        rt.get_clipboard_item(&item_id)
+    }
+    .ok_or_else(|| "clipboard item is no longer available".to_owned())?;
+
+    state
+        .clipboard_sync
+        .apply_remote_clip(
+            &app,
+            item.kind,
+            item.text.as_deref(),
+            item.image_png.as_deref(),
+            item.sensitive,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn reveal_sensitive_item(
+    state: State<'_, DesktopState>,
+    item_id: String,
+) -> Result<Option<String>, String> {
+    let item = {
+        let mut rt = state.runtime.write().await;
+        rt.get_clipboard_item(&item_id)
+    };
+    Ok(item.and_then(|i| i.text))
+}
+
+#[tauri::command]
 pub async fn send_clipboard_image(
     state: State<'_, DesktopState>,
     image_base64: String,
     mime: String,
+    item_id: Option<String>,
 ) -> Result<(), String> {
     if state.clipboard_sync.is_paused() {
         return Err("clipboard sync is paused".to_owned());
@@ -118,6 +189,18 @@ pub async fn send_clipboard_image(
     let bytes = STANDARD
         .decode(image_base64.trim())
         .map_err(|e| format!("invalid base64 image payload: {e}"))?;
+    if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+        state.runtime.write().await.store_clipboard_item(
+            id,
+            StoredClipboardItem {
+                kind: ClipboardKind::Image,
+                text: None,
+                image_png: Some(bytes.clone()),
+                sensitive: false,
+                created_at: Instant::now(),
+            },
+        );
+    }
     state.clipboard_sync.suppress_image_png(&bytes);
     state
         .cmd_tx
@@ -378,41 +461,72 @@ pub async fn pick_files(app: AppHandle) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+pub async fn open_save_folder(
+    state: State<'_, DesktopState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let download_dir = {
+        let rt = state.runtime.read().await;
+        rt.settings.download_dir.clone()
+    };
+    tokio::fs::create_dir_all(&download_dir)
+        .await
+        .map_err(|e| format!("failed to prepare save folder: {e}"))?;
+    let canonical = tokio::fs::canonicalize(&download_dir)
+        .await
+        .map_err(|e| format!("failed to resolve save folder: {e}"))?;
+    let meta = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|e| format!("failed to stat save folder: {e}"))?;
+    if !meta.is_dir() {
+        return Err("save folder is not a directory".to_owned());
+    }
+    tokio::task::spawn_blocking(move || {
+        app.opener()
+            .open_path(canonical.to_string_lossy(), None::<&str>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("opener task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn open_file_in_folder(
     state: State<'_, DesktopState>,
     app: AppHandle,
-    path: Option<String>,
+    transfer_id: u32,
 ) -> Result<(), String> {
-    let target = match path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let rt = state.runtime.read().await;
-            rt.settings.download_dir.clone()
-        }
+    let (saved_path, download_dir) = {
+        let rt = state.runtime.read().await;
+        (
+            rt.saved_paths.get(&transfer_id).cloned(),
+            rt.settings.download_dir.clone(),
+        )
     };
+    let target = saved_path.ok_or_else(|| format!("unknown transfer id {transfer_id}"))?;
 
-    if !tokio::fs::try_exists(&target)
+    let canonical_base = tokio::fs::canonicalize(&download_dir)
         .await
-        .map_err(|e| format!("failed to inspect path: {e}"))?
-    {
-        return Err(format!("path does not exist: {}", target.display()));
+        .map_err(|e| format!("failed to resolve save folder: {e}"))?;
+    let canonical_target = tokio::fs::canonicalize(&target)
+        .await
+        .map_err(|e| format!("failed to resolve received file: {e}"))?;
+
+    if !canonical_target.starts_with(&canonical_base) {
+        return Err("refusing to reveal file outside save folder".to_owned());
     }
 
-    let meta = tokio::fs::metadata(&target)
+    let meta = tokio::fs::symlink_metadata(&canonical_target)
         .await
-        .map_err(|e| format!("failed to stat path: {e}"))?;
-    let is_dir = meta.is_dir();
+        .map_err(|e| format!("failed to stat received file: {e}"))?;
+    if meta.file_type().is_symlink() || meta.is_dir() {
+        return Err("received item is not a regular file".to_owned());
+    }
 
     tokio::task::spawn_blocking(move || {
-        if is_dir {
-            app.opener()
-                .open_path(target.to_string_lossy(), None::<&str>)
-                .map_err(|e| e.to_string())
-        } else {
-            app.opener()
-                .reveal_item_in_dir(&target)
-                .map_err(|e| e.to_string())
-        }
+        app.opener()
+            .reveal_item_in_dir(&canonical_target)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("opener task failed: {e}"))?
@@ -442,8 +556,12 @@ mod tests {
         assert!(is_allowed_external_url("https://klipdrop.app/test"));
         assert!(is_allowed_external_url("http://192.168.1.50:5173"));
         assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("smb://evil.local/share"));
+        assert!(!is_allowed_external_url("ms-msdt:/id"));
+        assert!(!is_allowed_external_url("search-ms:query=secret"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
         assert!(!is_allowed_external_url("data:text/html,hello"));
+        assert!(!is_allowed_external_url("http:///no-host"));
         assert!(!is_allowed_external_url("https://evil.test\nrm -rf /"));
     }
 }

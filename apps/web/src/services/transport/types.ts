@@ -53,8 +53,15 @@ export interface TransportAdapter {
   start(roomCode: string, guestMode: boolean): Promise<void>;
   joinRoom(roomCode: string, guestMode: boolean): Promise<void>;
   disconnect(): Promise<void> | void;
-  sendTextClip(text: string, kind: ClipboardKind, sensitive: boolean): Promise<boolean>;
-  sendImageClip(blob: Blob, mime: string): Promise<number>;
+  sendTextClip(
+    text: string,
+    kind: ClipboardKind,
+    sensitive: boolean,
+    itemId?: string
+  ): Promise<boolean>;
+  sendImageClip(blob: Blob, mime: string, itemId?: string): Promise<number>;
+  copyItem?(itemId: string): Promise<void>;
+  revealSensitiveItem?(itemId: string): Promise<string | null>;
   sendFiles(peerId: string, files: File[]): Promise<void>;
   pickAndSendFiles?(peerId: string): Promise<void>;
   sendFilePaths?(peerId: string, paths: string[]): Promise<void>;
@@ -76,6 +83,7 @@ export interface TransportAdapter {
   setClipboardPaused(paused: boolean): Promise<void> | void;
   setDirectOnlyLargeFiles(enabled: boolean): Promise<void> | void;
   pickSaveDirectory(): Promise<string | null>;
-  openFileInFolder?(path?: string): Promise<void>;
+  openSaveFolder?(): Promise<void>;
+  openFileInFolder?(uiTransferId: string): Promise<void>;
   openExternalUrl?(url: string): Promise<void>;
 }

@@ -1,7 +1,6 @@
 import type { Env } from "./types";
 
 const STATIC_ALLOWED_ORIGINS = [
-  "http://localhost:5173",
   "tauri://localhost",
   "http://tauri.localhost",
 ] as const;
@@ -28,6 +27,9 @@ function normalizeOrigin(raw: string | undefined): string | null {
 
 export function buildAllowedOrigins(env: Env): Set<string> {
   const allowed = new Set<string>(STATIC_ALLOWED_ORIGINS);
+  if (env.ALLOW_DEV_ORIGINS === "true") {
+    allowed.add("http://localhost:5173");
+  }
   const appOrigin = normalizeOrigin(env.VITE_APP_URL);
   if (appOrigin) {
     allowed.add(appOrigin);

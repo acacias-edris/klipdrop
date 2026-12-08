@@ -19,9 +19,31 @@ use crate::clipboard_codec::{
     classify_clipboard_text, decode_png_to_rgba, encode_rgba_to_png, rgba_digest_hex, sha256_hex,
     EchoGuard,
 };
-use crate::state::{DesktopState, DesktopUiEvent};
+use crate::clipboard_concealed::is_concealed;
+use crate::state::{DesktopState, DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL};
 
 pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
+pub const SECRET_CLEAR_DELAY: Duration = Duration::from_secs(45);
+
+fn normalized_text_sha256(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let stripped = normalized.trim_end_matches('\0');
+    sha256_hex(stripped.as_bytes())
+}
+
+fn spawn_secret_auto_clear(app: AppHandle, secret_sha: String) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SECRET_CLEAR_DELAY).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(current) = app.clipboard().read_text() {
+                if normalized_text_sha256(&current) == secret_sha {
+                    let _ = app.clipboard().clear();
+                }
+            }
+        })
+        .await;
+    });
+}
 
 enum PollUpdate {
     None,
@@ -57,7 +79,7 @@ impl ClipboardSyncController {
     }
 
     pub fn suppress_text(&self, text: &str) {
-        let sha = sha256_hex(text.as_bytes());
+        let sha = normalized_text_sha256(text);
         if let Ok(mut g) = self.guard.lock() {
             g.record_remote_text(sha, Instant::now());
         }
@@ -92,15 +114,17 @@ impl ClipboardSyncController {
                     return Ok(());
                 };
                 self.suppress_text(txt);
+                let secret_sha = normalized_text_sha256(txt);
                 let txt_owned = txt.to_owned();
+                let app_for_write = app_clone.clone();
                 tokio::task::spawn_blocking(move || {
                     if sensitive {
-                        app_clone
+                        app_for_write
                             .clipboard()
                             .write_secret(txt_owned)
                             .map_err(|e| e.to_string())
                     } else {
-                        app_clone
+                        app_for_write
                             .clipboard()
                             .write_text(txt_owned)
                             .map_err(|e| e.to_string())
@@ -108,6 +132,9 @@ impl ClipboardSyncController {
                 })
                 .await
                 .map_err(|e| format!("clipboard write join failed: {e}"))??;
+                if sensitive {
+                    spawn_secret_auto_clear(app_clone, secret_sha);
+                }
             }
             ClipboardKind::Image => {
                 let Some(png_bytes) = image_bytes else {
@@ -134,13 +161,13 @@ impl ClipboardSyncController {
     }
 
     pub fn spawn_poller(
-        self: Arc<Self>,
-        app: AppHandle,
-        cmd_tx: mpsc::Sender<CoreCommand>,
-        device_name: String,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
+    self: Arc<Self>,
+    app: AppHandle,
+    cmd_tx: mpsc::Sender<CoreCommand>,
+    device_name: String,
+) -> JoinHandle<()> {
+    tauri::async_runtime::handle().inner().spawn(async move {
+        let mut ticker = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut was_paused = self.is_paused();
 
@@ -183,7 +210,17 @@ impl ClipboardSyncController {
                                 sensitive,
                             })
                             .await;
-                        emit_local_clipboard(&app, kind, "text/plain", Some(text), None, 0, sensitive, &device_name);
+                        emit_local_clipboard(
+                            &app,
+                            kind,
+                            "text/plain",
+                            Some(text),
+                            None,
+                            0,
+                            sensitive,
+                            &device_name,
+                        )
+                        .await;
                     }
                     PollUpdate::Image { png_bytes } => {
                         let len = png_bytes.len();
@@ -193,11 +230,21 @@ impl ClipboardSyncController {
                                 kind: ClipboardKind::Image,
                                 mime: "image/png".to_owned(),
                                 text: None,
-                                image_bytes: Some(png_bytes),
+                                image_bytes: Some(png_bytes.clone()),
                                 sensitive: false,
                             })
                             .await;
-                        emit_local_clipboard(&app, ClipboardKind::Image, "image/png", None, Some(b64), len, false, &device_name);
+                        emit_local_clipboard(
+                            &app,
+                            ClipboardKind::Image,
+                            "image/png",
+                            None,
+                            Some((b64, png_bytes)),
+                            len,
+                            false,
+                            &device_name,
+                        )
+                        .await;
                     }
                 }
             }
@@ -212,7 +259,7 @@ impl ClipboardSyncController {
                 .read_text()
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| sha256_hex(s.as_bytes()));
+                .map(|s| normalized_text_sha256(&s));
             let rgba_sha = app_clone
                 .clipboard()
                 .read_image()
@@ -231,9 +278,27 @@ impl ClipboardSyncController {
     fn poll_once_blocking(&self, app: &AppHandle) -> PollUpdate {
         let now = Instant::now();
 
+        if is_concealed() {
+            let text_sha = app
+                .clipboard()
+                .read_text()
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| normalized_text_sha256(&s));
+            let rgba_sha = app
+                .clipboard()
+                .read_image()
+                .ok()
+                .map(|img| rgba_digest_hex(img.width(), img.height(), img.rgba()));
+            if let Ok(mut g) = self.guard.lock() {
+                g.seed_local_snapshot(text_sha, rgba_sha);
+            }
+            return PollUpdate::None;
+        }
+
         if let Ok(txt) = app.clipboard().read_text() {
             if !txt.trim().is_empty() {
-                let sha = sha256_hex(txt.as_bytes());
+                let sha = normalized_text_sha256(&txt);
                 let should_emit = self
                     .guard
                     .lock()
@@ -290,20 +355,49 @@ impl ClipboardSyncController {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_local_clipboard(
+async fn emit_local_clipboard(
     app: &AppHandle,
     kind: ClipboardKind,
     mime: &str,
     text: Option<String>,
-    image_base64: Option<String>,
+    image_data: Option<(String, Vec<u8>)>,
     image_bytes_len: usize,
     sensitive: bool,
     device_name: &str,
 ) {
-    let peer_id = app
-        .try_state::<DesktopState>()
-        .map(|s| s.identity.device_id.clone())
-        .unwrap_or_default();
+    let item_id = uuid::Uuid::new_v4().to_string();
+    let (image_base64, image_png) = match image_data {
+        Some((b64, bytes)) => (Some(b64), Some(bytes)),
+        None => (None, None),
+    };
+
+    let mut peer_id = String::new();
+    if let Some(state) = app.try_state::<DesktopState>() {
+        peer_id = state.identity.device_id.clone();
+        state.runtime.write().await.store_clipboard_item(
+            item_id.clone(),
+            StoredClipboardItem {
+                kind,
+                text: text.clone(),
+                image_png,
+                sensitive,
+                created_at: Instant::now(),
+            },
+        );
+        if sensitive {
+            let app_cleanup = app.clone();
+            let id_cleanup = item_id.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(SENSITIVE_ITEM_TTL).await;
+                if let Some(st) = app_cleanup.try_state::<DesktopState>() {
+                    let mut rt = st.runtime.write().await;
+                    rt.clipboard_items.remove(&id_cleanup);
+                    rt.prune_expired_sensitive(Instant::now());
+                }
+            });
+        }
+    }
+
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -311,16 +405,17 @@ fn emit_local_clipboard(
     let _ = app.emit(
         "klipdrop://event",
         DesktopUiEvent::ClipboardReceived {
-            item_id: uuid::Uuid::new_v4().to_string(),
+            item_id,
             kind,
             mime: mime.to_owned(),
-            text,
+            text: if sensitive { None } else { text },
             image_base64,
             image_bytes_len,
             peer_id,
             device_name: device_name.to_owned(),
             path: ConnectionPath::Lan,
             sensitive,
+            masked: sensitive,
             created_at,
             is_local: true,
         },
@@ -415,13 +510,13 @@ impl NotificationBackend for TauriNotificationBackend {
         Ok(())
     }
 
-    async fn notify_otp(&self, code: &str, app_name: &str) -> Result<(), CoreError> {
+    async fn notify_otp(&self, _code: &str, app_name: &str) -> Result<(), CoreError> {
         let _ = self
             .app
             .notification()
             .builder()
             .title("KlipDrop · OTP Synced")
-            .body(format!("{code} from {app_name}"))
+            .body(format!("Code from {app_name} copied"))
             .show();
         Ok(())
     }

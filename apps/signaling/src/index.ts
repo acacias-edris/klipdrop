@@ -1,11 +1,12 @@
 import { handleCorsPreflight, isOriginAllowed, withCors } from "./cors";
 import { isValidPeerId, isValidRoomCode } from "./protocol";
-import { getClientIp, invalidRoomLimiter, roomProbeLimiter } from "./rate-limit";
+import { consumeInvalidRoomLimit, consumeRoomProbeLimit, getClientIp } from "./rate-limit";
 import { RoomBroker } from "./room-broker";
 import { handleTurnCredentials } from "./turn";
+import { TurnBudget } from "./turn-budget";
 import type { Env } from "./types";
 
-export { RoomBroker };
+export { RoomBroker, TurnBudget };
 
 function jsonError(error: string, status: number, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify({ error }), {
@@ -23,7 +24,7 @@ export default {
       return handleCorsPreflight(request, env);
     }
 
-    // Strict CORS check whenever an Origin header is supplied (browsers always send Origin)
+    // Browser CORS policy enforcement when an Origin header is supplied
     const origin = request.headers.get("Origin");
     if (origin !== null && !isOriginAllowed(origin, env)) {
       return jsonError("Origin not allowed", 403);
@@ -57,7 +58,7 @@ export default {
       const peerId = url.searchParams.get("peerId");
 
       if (!isValidRoomCode(room)) {
-        const invalidLimit = invalidRoomLimiter.consume(clientIp);
+        const invalidLimit = await consumeInvalidRoomLimit(env, clientIp);
         if (!invalidLimit.allowed) {
           return withCors(
             jsonError("Too many invalid room attempts", 429, {
@@ -74,7 +75,7 @@ export default {
         return withCors(jsonError("Invalid peerId parameter", 400), request, env);
       }
 
-      const probeLimit = roomProbeLimiter.consumeDistinct(clientIp, room);
+      const probeLimit = await consumeRoomProbeLimit(env, clientIp, room);
       if (!probeLimit.allowed) {
         return withCors(
           jsonError("Too many room connection attempts", 429, {
@@ -96,5 +97,14 @@ export default {
     }
 
     return withCors(jsonError("Not Found", 404), request, env);
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    const budget = env.TURN_BUDGET.get(env.TURN_BUDGET.idFromName("global"));
+    ctx.waitUntil(budget.runAnalyticsCheck());
   },
 } satisfies ExportedHandler<Env>;

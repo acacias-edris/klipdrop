@@ -1,4 +1,5 @@
 pub mod clipboard_codec;
+pub mod clipboard_concealed;
 pub mod clipboard_sync;
 pub mod commands;
 pub mod events;
@@ -70,6 +71,7 @@ pub fn run() {
                 );
                 config.default_policy = settings.duplicate_policy;
                 config.enable_mdns = true;
+                config.peer_options.allow_http_lan_fallback = true;
 
                 let handle = KdpEngine::start(config)
                     .await
@@ -97,6 +99,10 @@ pub fn run() {
             let event_rx = engine_handle.subscribe();
             let cmd_tx = engine_handle.cmd_tx.clone();
             let identity = engine_handle.identity.clone();
+            eprintln!(
+                "[klipdrop] desktop started device_id={} device_name={} os={:?}",
+                identity.device_id, identity.device_name, os
+            );
 
             let desktop_state = DesktopState {
                 data_dir,
@@ -131,6 +137,8 @@ pub fn run() {
             commands::join_room,
             commands::send_clipboard_text,
             commands::send_clipboard_image,
+            commands::copy_item,
+            commands::reveal_sensitive_item,
             commands::offer_files,
             commands::respond_file_offer,
             commands::cancel_transfer,
@@ -142,6 +150,7 @@ pub fn run() {
             commands::set_download_dir,
             commands::pick_download_folder,
             commands::pick_files,
+            commands::open_save_folder,
             commands::open_file_in_folder,
             commands::open_external_url,
         ])

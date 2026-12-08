@@ -1,7 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import type { ClipboardKind, FileAckStatus, PeerOs } from "@klipdrop/protocol";
+import {
+  isValidRoomCode,
+  type ClipboardKind,
+  type FileAckStatus,
+  type PeerOs,
+} from "@klipdrop/protocol";
 import type {
   ClipboardItem,
   ConnectionPath,
@@ -42,6 +47,7 @@ interface DesktopBootstrapDto {
 
 type DesktopUiEvent =
   | { type: "room_ready"; roomCode: string }
+  | { type: "peer_joined"; peer: DesktopPeerDto }
   | { type: "peer_connected"; peer: DesktopPeerDto }
   | { type: "peer_path_updated"; peerId: string; path: ConnectionPath }
   | { type: "peer_disconnected"; peerId: string }
@@ -57,6 +63,7 @@ type DesktopUiEvent =
       deviceName: string;
       path: ConnectionPath;
       sensitive: boolean;
+      masked?: boolean;
       createdAt: number;
       isLocal: boolean;
     }
@@ -155,6 +162,7 @@ export class TauriInvokeTransport implements TransportAdapter {
   private unlistenEvent: UnlistenFn | null = null;
   private unlistenDragDrop: UnlistenFn | null = null;
   private activeTargetPeerId = "";
+  private disposed = false;
 
   constructor(callbacks: TransportCallbacks) {
     this.callbacks = callbacks;
@@ -165,16 +173,23 @@ export class TauriInvokeTransport implements TransportAdapter {
   }
 
   async start(roomCode: string, guestMode: boolean): Promise<void> {
+    this.disposed = false;
     this.cleanupListeners();
 
     this.unlistenEvent = await listen<DesktopUiEvent>("klipdrop://event", (event) => {
-      this.handleNativeEvent(event.payload);
+      if (!this.disposed) {
+        this.handleNativeEvent(event.payload);
+      }
     });
+    if (this.disposed) {
+      this.cleanupListeners();
+      return;
+    }
 
     try {
       const win = getCurrentWebviewWindow();
-      this.unlistenDragDrop = await win.onDragDropEvent((event) => {
-        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+      const unlisten = await win.onDragDropEvent((event) => {
+        if (!this.disposed && event.payload.type === "drop" && event.payload.paths.length > 0) {
           const targetId =
             this.activeTargetPeerId || Array.from(this.peers.keys())[0] || "";
           if (!targetId) {
@@ -187,11 +202,22 @@ export class TauriInvokeTransport implements TransportAdapter {
           });
         }
       });
+      if (this.disposed) {
+        unlisten();
+        this.cleanupListeners();
+        return;
+      }
+      this.unlistenDragDrop = unlisten;
     } catch {
       // Non-fatal if window drag-drop subscription is unavailable
     }
 
     const bootstrap = await invoke<DesktopBootstrapDto>("get_desktop_bootstrap");
+    if (this.disposed) {
+      this.cleanupListeners();
+      return;
+    }
+
     this.localIdentity = bootstrap.identity;
     this.defaultPolicy = bootstrap.duplicatePolicy;
     this.relayRemainingMb = bootstrap.relayRemainingMb;
@@ -211,6 +237,7 @@ export class TauriInvokeTransport implements TransportAdapter {
   }
 
   async joinRoom(roomCode: string, guestMode: boolean): Promise<void> {
+    if (this.disposed) return;
     const { wsBase, httpBase } = resolveSignalingEndpoints();
     const normalized = await invoke<string>("join_room", {
       roomCode,
@@ -218,10 +245,14 @@ export class TauriInvokeTransport implements TransportAdapter {
       wsBase,
       httpBase,
     });
-    this.callbacks.onRoomReady(normalized);
+    if (this.disposed) return;
+    if (isValidRoomCode(normalized)) {
+      this.callbacks.onRoomReady(normalized);
+    }
   }
 
   disconnect(): void {
+    this.disposed = true;
     this.cleanupListeners();
   }
 
@@ -239,16 +270,34 @@ export class TauriInvokeTransport implements TransportAdapter {
   async sendTextClip(
     text: string,
     kind: ClipboardKind,
-    sensitive: boolean
+    sensitive: boolean,
+    itemId?: string
   ): Promise<boolean> {
-    await invoke("send_clipboard_text", { text, kind, sensitive });
+    await invoke("send_clipboard_text", {
+      text,
+      kind,
+      sensitive,
+      itemId: itemId ?? null,
+    });
     return true;
   }
 
-  async sendImageClip(blob: Blob, mime: string): Promise<number> {
+  async sendImageClip(blob: Blob, mime: string, itemId?: string): Promise<number> {
     const imageBase64 = await blobToBase64(blob);
-    await invoke("send_clipboard_image", { imageBase64, mime });
+    await invoke("send_clipboard_image", {
+      imageBase64,
+      mime,
+      itemId: itemId ?? null,
+    });
     return this.peers.size;
+  }
+
+  async copyItem(itemId: string): Promise<void> {
+    await invoke("copy_item", { itemId });
+  }
+
+  async revealSensitiveItem(itemId: string): Promise<string | null> {
+    return invoke<string | null>("reveal_sensitive_item", { itemId });
   }
 
   async sendFiles(peerId: string, _files: File[]): Promise<void> {
@@ -339,8 +388,17 @@ export class TauriInvokeTransport implements TransportAdapter {
     return invoke<string | null>("pick_download_folder");
   }
 
-  async openFileInFolder(path?: string): Promise<void> {
-    await invoke("open_file_in_folder", { path: path ?? null });
+  async openSaveFolder(): Promise<void> {
+    await invoke("open_save_folder");
+  }
+
+  async openFileInFolder(uiTransferId: string): Promise<void> {
+    const raw = uiTransferId.replace(/^tx-native-/, "");
+    const transferId = Number(raw);
+    if (!Number.isInteger(transferId) || transferId <= 0) {
+      throw new Error("invalid transfer id");
+    }
+    await invoke("open_file_in_folder", { transferId });
   }
 
   async openExternalUrl(url: string): Promise<void> {
@@ -369,6 +427,7 @@ export class TauriInvokeTransport implements TransportAdapter {
         name: remote.name,
         os: remote.os,
         path: remote.path,
+        isGuest: remote.isGuest,
         trusted: remote.trusted,
         ...(remote.path === "relay"
           ? {
@@ -384,7 +443,15 @@ export class TauriInvokeTransport implements TransportAdapter {
   private handleNativeEvent(ev: DesktopUiEvent): void {
     switch (ev.type) {
       case "room_ready":
-        this.callbacks.onRoomReady(ev.roomCode);
+        if (isValidRoomCode(ev.roomCode)) {
+          this.callbacks.onRoomReady(ev.roomCode);
+        }
+        break;
+      case "peer_joined":
+        if (!this.peers.has(ev.peer.id)) {
+          this.peers.set(ev.peer.id, ev.peer);
+          this.emitPeers();
+        }
         break;
       case "peer_connected":
         this.peers.set(ev.peer.id, ev.peer);
@@ -407,6 +474,7 @@ export class TauriInvokeTransport implements TransportAdapter {
         if (ev.kind === "image" && ev.imageBase64) {
           imagePreviewUrl = base64ToBlobUrl(ev.imageBase64, ev.mime);
         }
+        const isMasked = Boolean(ev.masked || ev.sensitive);
         const item: ClipboardItem = {
           id: ev.itemId,
           kind: ev.kind,
@@ -416,11 +484,15 @@ export class TauriInvokeTransport implements TransportAdapter {
                   .toISOString()
                   .slice(11, 19)
                   .replace(/:/g, "")}.png`
-              : ev.text ?? "",
+              : isMasked
+                ? ""
+                : ev.text ?? "",
           sourceDevice: ev.deviceName,
           sourcePath: ev.path,
           relativeTime: "Just now",
           sensitive: ev.sensitive,
+          masked: isMasked,
+          ...(ev.sensitive ? { expiresAt: Date.now() + 60_000 } : {}),
           ...(imagePreviewUrl
             ? {
                 imagePreviewUrl,

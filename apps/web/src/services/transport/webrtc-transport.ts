@@ -17,6 +17,7 @@ export class WebRtcTransport implements TransportAdapter {
   private engine: TransferEngine | null = null;
   private clipboardPaused = false;
   private guestModeActive = false;
+  private readonly sensitiveTexts = new Map<string, { text: string; expiresAt: number }>();
 
   constructor(callbacks: TransportCallbacks, initiallyPaused = false) {
     this.callbacks = callbacks;
@@ -39,7 +40,7 @@ export class WebRtcTransport implements TransportAdapter {
       onPeerChannelsReady: (peerId) => {
         engine.flushPendingFiles(peerId);
       },
-      onControlMessage: (fromPeerId, meta, path, _trusted, msg: ControlMessage) => {
+      onControlMessage: (fromPeerId, meta, path, trusted, msg: ControlMessage) => {
         if (msg.type === "guest_drop_mode") {
           if (msg.enabled && !msg.clipboardVisible) {
             this.guestModeActive = true;
@@ -48,19 +49,34 @@ export class WebRtcTransport implements TransportAdapter {
           return;
         }
         if (msg.type === "clipboard_item") {
-          if (this.clipboardPaused || this.guestModeActive) return;
+          if (
+            this.clipboardPaused ||
+            this.guestModeActive ||
+            !trusted ||
+            this.rtc?.isPeerGuest(fromPeerId)
+          ) {
+            return;
+          }
           if (msg.kind === "image") {
             engine.handleControlMessage(fromPeerId, meta.deviceName, path, msg);
             return;
           }
+          if (msg.sensitive) {
+            this.sensitiveTexts.set(msg.itemId, {
+              text: msg.text ?? "",
+              expiresAt: Date.now() + 60_000,
+            });
+          }
           const nextClip: ClipboardItem = {
             id: msg.itemId,
             kind: msg.kind,
-            content: msg.text ?? "",
+            content: msg.sensitive ? "" : (msg.text ?? ""),
             sourceDevice: meta.deviceName,
             sourcePath: path,
             relativeTime: "Just now",
             sensitive: msg.sensitive,
+            masked: msg.sensitive,
+            ...(msg.sensitive ? { expiresAt: Date.now() + 60_000 } : {}),
           };
           this.callbacks.onClipboardItem(nextClip);
           return;
@@ -112,15 +128,23 @@ export class WebRtcTransport implements TransportAdapter {
     this.rtc?.disconnect();
     this.rtc = null;
     this.engine = null;
+    this.sensitiveTexts.clear();
   }
 
   async sendTextClip(
     text: string,
     kind: ClipboardKind,
-    sensitive: boolean
+    sensitive: boolean,
+    itemIdArg?: string
   ): Promise<boolean> {
     if (!this.rtc) return false;
-    const itemId = safeRandomUUID();
+    const itemId = itemIdArg || safeRandomUUID();
+    if (sensitive) {
+      this.sensitiveTexts.set(itemId, {
+        text,
+        expiresAt: Date.now() + 60_000,
+      });
+    }
     const byteLength = new TextEncoder().encode(text).byteLength;
     this.rtc.broadcastControl(
       {
@@ -138,6 +162,23 @@ export class WebRtcTransport implements TransportAdapter {
       true
     );
     return true;
+  }
+
+  async copyItem(itemId: string): Promise<void> {
+    const text = await this.revealSensitiveItem(itemId);
+    if (text && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    }
+  }
+
+  async revealSensitiveItem(itemId: string): Promise<string | null> {
+    const now = Date.now();
+    for (const [key, entry] of this.sensitiveTexts.entries()) {
+      if (entry.expiresAt <= now) {
+        this.sensitiveTexts.delete(key);
+      }
+    }
+    return this.sensitiveTexts.get(itemId)?.text ?? null;
   }
 
   async sendImageClip(blob: Blob, mime: string): Promise<number> {
@@ -165,7 +206,12 @@ export class WebRtcTransport implements TransportAdapter {
   }
 
   setDeviceTrusted(peerId: string, deviceName: string, trusted: boolean): void {
-    setPeerTrusted(peerId, peerId, deviceName, trusted);
+    if (this.rtc?.isPeerGuest(peerId)) {
+      return;
+    }
+    const pubKey = this.rtc?.getPeerPublicKey(peerId);
+    if (!pubKey) return;
+    setPeerTrusted(pubKey, peerId, deviceName, trusted);
     this.rtc?.updatePeerTrust(peerId, trusted);
   }
 

@@ -1,4 +1,8 @@
 # Copy to .dev.vars for local Cloudflare Realtime TURN testing (never commit .dev.vars)
 CF_TURN_TOKEN_ID=
 CF_TURN_API_TOKEN=
+CF_ACCOUNT_ID=
+CF_ANALYTICS_TOKEN=
+ALLOW_DEV_ORIGINS=true
+TURN_DISABLED=false
 VITE_APP_URL=https://klipdrop.example.com

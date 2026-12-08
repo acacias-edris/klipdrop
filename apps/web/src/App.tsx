@@ -78,8 +78,11 @@ export default function App() {
     handleResendTransfer,
     handleToggleDirectOnly,
     handlePickSaveDirectory,
+    handleOpenSaveFolder,
     handleOpenFileInFolder,
     handleOpenExternalUrl,
+    handleCopyClipItem,
+    handleRevealSensitiveItem,
   } = engine;
 
   const [draftClip, setDraftClip] = useState("");
@@ -190,14 +193,15 @@ export default function App() {
       } else if (key === "c" && !pairModalOpen && !guestModeActive && clips[0]) {
         event.preventDefault();
         const latest = clips[0];
-        void navigator.clipboard?.writeText(latest.content).catch(() => {});
-        toast(`Copied latest ${latest.kind.toUpperCase()} from ${latest.sourceDevice}`);
+        void handleCopyClipItem(latest)
+          .then(() => toast(`Copied latest ${latest.kind.toUpperCase()} from ${latest.sourceDevice}`))
+          .catch(() => toast.error("Clipboard item is no longer available"));
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clips, guestModeActive, pairModalOpen]);
+  }, [clips, guestModeActive, handleCopyClipItem, pairModalOpen]);
 
   const handleSelectDevice = (device: PeerDevice) => {
     setTargetDeviceId(device.id);
@@ -422,9 +426,13 @@ export default function App() {
                       <ClipboardCard
                         key={clip.id}
                         item={clip}
-                        onCopy={(item) =>
-                          toast(`Copied ${item.kind.toUpperCase()} to clipboard`)
-                        }
+                        disableBrowserClipboard={isDesktop}
+                        onRevealSensitive={handleRevealSensitiveItem}
+                        onCopy={(item) => {
+                          void handleCopyClipItem(item)
+                            .then(() => toast(`Copied ${item.kind.toUpperCase()} to clipboard`))
+                            .catch(() => toast.error("Clipboard item is no longer available"));
+                        }}
                         onOpenUrl={isDesktop ? handleOpenExternalUrl : undefined}
                       />
                     ))}
@@ -522,7 +530,7 @@ export default function App() {
                   canPickDirectory={canPickDirectory}
                   onPickSaveDirectory={() => void handlePickSaveDirectory()}
                   onOpenSaveFolder={
-                    isDesktop ? () => handleOpenFileInFolder() : undefined
+                    isDesktop ? () => handleOpenSaveFolder() : undefined
                   }
                 />
               ) : null}

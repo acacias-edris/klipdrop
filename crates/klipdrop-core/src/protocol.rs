@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -18,7 +18,7 @@ pub const FLAG_EOF: u32 = 0x01;
 pub const FLAG_INLINE_IMAGE: u32 = 0x02;
 pub const FLAG_ABORT: u32 = 0x04;
 
-pub const ROOM_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+pub const ROOM_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const ROOM_CODE_VALID_CHARS: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 #[derive(Debug, Error)]
@@ -37,7 +37,80 @@ pub enum ProtocolError {
     InvalidMessage(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_u64_lenient<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(0),
+        serde_json::Value::Number(num) => {
+            if let Some(u) = num.as_u64() {
+                Ok(u)
+            } else if let Some(i) = num.as_i64() {
+                Ok(i.max(0) as u64)
+            } else if let Some(f) = num.as_f64() {
+                Ok(if f.is_finite() && f >= 0.0 {
+                    f as u64
+                } else {
+                    0
+                })
+            } else {
+                Ok(0)
+            }
+        }
+        serde_json::Value::String(s) => s.trim().parse::<u64>().map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected numeric timestamp, got {other}"
+        ))),
+    }
+}
+
+fn default_protocol_version() -> u8 {
+    PROTOCOL_VERSION
+}
+
+fn default_sdp_offer_type() -> String {
+    "offer".to_owned()
+}
+
+fn deserialize_offer_type<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<String>::deserialize(deserializer)?;
+    Ok(val.filter(|s| !s.is_empty()).unwrap_or_else(default_sdp_offer_type))
+}
+
+fn default_sdp_answer_type() -> String {
+    "answer".to_owned()
+}
+
+fn deserialize_answer_type<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<String>::deserialize(deserializer)?;
+    Ok(val.filter(|s| !s.is_empty()).unwrap_or_else(default_sdp_answer_type))
+}
+
+fn default_turn_ttl() -> u64 {
+    3600
+}
+
+fn default_relay_cap_mb() -> u64 {
+    RELAY_DAILY_LIMIT_MB
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PeerOs {
     Windows,
@@ -46,6 +119,19 @@ pub enum PeerOs {
     Android,
     Ios,
     Web,
+}
+
+impl<'de> Deserialize<'de> for PeerOs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(raw
+            .as_deref()
+            .map(PeerOs::from_tag)
+            .unwrap_or(PeerOs::Web))
+    }
 }
 
 impl PeerOs {
@@ -130,20 +216,31 @@ pub enum FileAckStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PeerMetadata {
     pub peer_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub device_name: String,
+    #[serde(default = "default_peer_os")]
     pub os: PeerOs,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub public_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub guest_mode: bool,
+}
+
+fn default_peer_os() -> PeerOs {
+    PeerOs::Web
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalingEnvelope<T> {
+    #[serde(default = "default_protocol_version")]
     pub v: u8,
     #[serde(rename = "type")]
     pub msg_type: String,
     pub room: String,
     pub from: String,
+    #[serde(default)]
     pub to: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     pub ts: u64,
     pub payload: T,
 }
@@ -152,6 +249,7 @@ pub struct SignalingEnvelope<T> {
 #[serde(rename_all = "camelCase")]
 pub struct PeerJoinedPayload {
     pub peer: PeerMetadata,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roster: Vec<PeerMetadata>,
 }
 
@@ -159,12 +257,17 @@ pub struct PeerJoinedPayload {
 #[serde(rename_all = "camelCase")]
 pub struct PeerLeftPayload {
     pub peer_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roster: Vec<PeerMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdpOfferPayload {
-    #[serde(rename = "type")]
+    #[serde(
+        default = "default_sdp_offer_type",
+        rename = "type",
+        deserialize_with = "deserialize_offer_type"
+    )]
     pub sdp_type: String,
     pub sdp: String,
 }
@@ -180,7 +283,11 @@ impl SdpOfferPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdpAnswerPayload {
-    #[serde(rename = "type")]
+    #[serde(
+        default = "default_sdp_answer_type",
+        rename = "type",
+        deserialize_with = "deserialize_answer_type"
+    )]
     pub sdp_type: String,
     pub sdp: String,
 }
@@ -197,6 +304,7 @@ impl SdpAnswerPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IceCandidatePayload {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub candidate: String,
     #[serde(default)]
     pub sdp_mid: Option<String>,
@@ -209,7 +317,22 @@ pub struct IceCandidatePayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalingErrorPayload {
     pub code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRequestPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomePayload {
+    pub peer_id: String,
+    pub resume_token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,18 +344,55 @@ pub enum SignalingBody {
     SdpOffer(SdpOfferPayload),
     SdpAnswer(SdpAnswerPayload),
     IceCandidate(IceCandidatePayload),
+    TurnRequest(TurnRequestPayload),
+    TurnCredentials(TurnCredentialsResponse),
+    Welcome(WelcomePayload),
     Error(SignalingErrorPayload),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalingMessage {
+    #[serde(default = "default_protocol_version")]
     pub v: u8,
     pub room: String,
     pub from: String,
+    #[serde(default)]
     pub to: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     pub ts: u64,
     #[serde(flatten)]
     pub body: SignalingBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedSignalingFrame {
+    Message(SignalingMessage),
+    UnknownType(String),
+}
+
+const KNOWN_SIGNALING_TYPES: &[&str] = &[
+    "join_room",
+    "peer_joined",
+    "peer_left",
+    "sdp_offer",
+    "sdp_answer",
+    "ice_candidate",
+    "turn_request",
+    "turn_credentials",
+    "welcome",
+    "error",
+];
+
+/// Parses an incoming signaling JSON text without aborting on future/unknown message types.
+pub fn parse_signaling_frame(raw: &str) -> Result<ParsedSignalingFrame, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(msg_type) = value.get("type").and_then(|v| v.as_str()) {
+        if !KNOWN_SIGNALING_TYPES.contains(&msg_type) {
+            return Ok(ParsedSignalingFrame::UnknownType(msg_type.to_owned()));
+        }
+    }
+    let msg: SignalingMessage = serde_json::from_value(value)?;
+    Ok(ParsedSignalingFrame::Message(msg))
 }
 
 impl SignalingMessage {
@@ -281,8 +441,11 @@ pub struct IceServerEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnCredentialsResponse {
+    #[serde(default = "default_turn_ttl")]
     pub ttl: u64,
+    #[serde(default = "default_relay_cap_mb", deserialize_with = "deserialize_null_default")]
     pub relay_cap_mb: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ice_servers: Vec<IceServerEntry>,
     #[serde(default)]
     pub fallback: Option<String>,
@@ -293,13 +456,18 @@ pub struct TurnCredentialsResponse {
 pub enum ControlMessage {
     #[serde(rename_all = "camelCase")]
     Hello {
+        #[serde(default = "default_protocol_version")]
         v: u8,
         device_id: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         device_name: String,
+        #[serde(default = "default_peer_os")]
         os: PeerOs,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         public_key: String,
         nonce: String,
         sig: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         trusted: bool,
     },
     #[serde(rename_all = "camelCase")]
@@ -467,31 +635,93 @@ pub fn decode_data_frame_bytes(raw: Bytes) -> Result<(DataChunkHeader, Bytes), P
     Ok((header, payload))
 }
 
-/// Guards against path traversal per PROTOCOL.md §3 rule 1.
-/// Returns normalized slash-delimited relative path or `None` if unsafe.
+/// Guards against path traversal, symlink/ADS tricks, bidi spoofing, and reserved names.
+/// Returns NFC-normalized slash-delimited relative path or `None` if unsafe.
 pub fn sanitize_rel_path(rel_path: &str) -> Option<String> {
-    if rel_path.is_empty()
-        || rel_path.starts_with('/')
-        || rel_path.contains('\\')
-        || rel_path.contains('\0')
-    {
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let norm = nfc.normalize(rel_path);
+    if norm.is_empty() || norm.len() > 1024 || norm.starts_with('/') {
         return None;
     }
-    let bytes = rel_path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return None;
-    }
-    let mut segments = Vec::new();
-    for seg in rel_path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+
+    let mut out = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.len() > 255 {
             return None;
         }
-        segments.push(seg);
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return None;
+        }
+        if seg.chars().any(|c| {
+            c.is_control()
+                || r#"\:*?"<>|"#.contains(c)
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        }) {
+            return None;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if is_windows_reserved(&lower)
+            || lower.ends_with(".klipdrop.part")
+            || lower.ends_with(".klipdrop.meta")
+        {
+            return None;
+        }
+        out.push(seg.to_owned());
     }
-    if segments.is_empty() {
+
+    if out.is_empty() || out.len() > 16 {
         return None;
     }
-    Some(segments.join("/"))
+
+    let joined = out.join("/");
+    let mut has_component = false;
+    for comp in std::path::Path::new(&joined).components() {
+        has_component = true;
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return None;
+        }
+    }
+    if !has_component {
+        return None;
+    }
+
+    Some(joined)
+}
+
+fn is_windows_reserved(lower: &str) -> bool {
+    let stem = lower.split('.').next().unwrap_or("");
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+const RISKY_MANUAL_EXTENSIONS: &[&str] = &[
+    ".desktop", ".lnk", ".url", ".bat", ".cmd", ".ps1", ".vbs", ".js",
+    ".sh", ".command", ".app", ".exe", ".msi", ".scr", ".jar", ".appimage",
+];
+
+/// Returns true if an offer path is a dotfile/dotdir or has a risky executable/shortcut extension
+/// that must never be auto-accepted even from trusted peers.
+pub fn requires_manual_approval_path(clean_rel: &str) -> bool {
+    let mut last_seg = "";
+    for seg in clean_rel.split('/') {
+        if seg.starts_with('.') {
+            return true;
+        }
+        last_seg = seg;
+    }
+    let lower = last_seg.to_ascii_lowercase();
+    RISKY_MANUAL_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 pub fn normalize_room_code(raw: &str) -> String {

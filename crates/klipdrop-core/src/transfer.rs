@@ -15,10 +15,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::protocol::{
-    encode_data_frame, sanitize_rel_path, unix_timestamp_ms, utc_date_string, ClipboardKind,
-    ConnectionPath, ControlMessage, DataChunkHeader, DuplicatePolicy, FileAcceptAction,
-    FileAckStatus, CHUNK_SIZE, FLAG_ABORT, FLAG_EOF, FLAG_INLINE_IMAGE, HIGH_WATER_MARK,
-    LOW_WATER_MARK,
+    encode_data_frame, requires_manual_approval_path, sanitize_rel_path, unix_timestamp_ms,
+    utc_date_string, ClipboardKind, ConnectionPath, ControlMessage, DataChunkHeader,
+    DuplicatePolicy, FileAcceptAction, FileAckStatus, CHUNK_SIZE, FLAG_ABORT, FLAG_EOF,
+    FLAG_INLINE_IMAGE, HIGH_WATER_MARK, LOW_WATER_MARK,
 };
 use crate::{CoreError, CoreEvent};
 
@@ -435,6 +435,7 @@ where
 struct ActiveIncomingFile {
     from_peer_id: String,
     offer: FileOfferInfo,
+    resolved_rel: String,
     final_path: PathBuf,
     part_path: PathBuf,
     meta_path: PathBuf,
@@ -464,6 +465,13 @@ pub struct PendingOffer {
     pub device_name: String,
     pub is_guest: bool,
     pub offer: FileOfferInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferGateResult {
+    RejectInvalidPath,
+    QueuePending { clean_rel: String },
+    AutoAccept { clean_rel: String },
 }
 
 pub struct IncomingTransferManager {
@@ -508,6 +516,38 @@ impl IncomingTransferManager {
         self.pending_offers.remove(&(peer_id.to_owned(), transfer_id))
     }
 
+    pub fn gate_incoming_offer(
+        &mut self,
+        from_peer_id: &str,
+        device_name: &str,
+        trusted: bool,
+        is_guest: bool,
+        require_untrusted_approval: bool,
+        offer: FileOfferInfo,
+    ) -> OfferGateResult {
+        let Some(clean_rel) = sanitize_rel_path(&offer.rel_path) else {
+            return OfferGateResult::RejectInvalidPath;
+        };
+
+        let needs_manual = is_guest
+            || (!trusted && require_untrusted_approval)
+            || requires_manual_approval_path(&clean_rel);
+
+        if needs_manual {
+            let mut sanitized_offer = offer;
+            sanitized_offer.rel_path = clean_rel.clone();
+            self.queue_pending_offer(PendingOffer {
+                from_peer_id: from_peer_id.to_owned(),
+                device_name: device_name.to_owned(),
+                is_guest,
+                offer: sanitized_offer,
+            });
+            return OfferGateResult::QueuePending { clean_rel };
+        }
+
+        OfferGateResult::AutoAccept { clean_rel }
+    }
+
     /// Resolves and prepares an incoming `FileOffer`, returning the control message(s) to send back.
     pub async fn handle_file_offer(
         &mut self,
@@ -535,28 +575,20 @@ impl IncomingTransferManager {
         fs::create_dir_all(&base_dir).await?;
         let canonical_base = fs::canonicalize(&base_dir).await?;
 
-        let mut target_path = base_dir.clone();
-        for seg in clean_rel.split('/') {
-            target_path.push(seg);
-        }
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).await?;
-            let canonical_parent = fs::canonicalize(parent).await?;
-            if !canonical_parent.starts_with(&canonical_base) {
-                return Ok(vec![ControlMessage::FileAck {
-                    transfer_id: offer.transfer_id,
-                    status: FileAckStatus::Error,
-                    bytes_received: 0,
-                    sha256: String::new(),
-                    error: Some("invalid_path".to_owned()),
-                }]);
-            }
-        }
+        let Some(target_path) = resolve_safe_target_path(&canonical_base, &clean_rel).await? else {
+            return Ok(vec![ControlMessage::FileAck {
+                transfer_id: offer.transfer_id,
+                status: FileAckStatus::Error,
+                bytes_received: 0,
+                sha256: String::new(),
+                error: Some("invalid_path".to_owned()),
+            }]);
+        };
 
         // Case A: Exact duplicate check (file exists, same size, same SHA-256).
-        if let Ok(existing_meta) = fs::metadata(&target_path).await {
-            if existing_meta.is_file() && existing_meta.len() == offer.size {
-                let local_sha = sha256_file_async(&target_path).await?;
+        if let Ok(existing_meta) = fs::symlink_metadata(&target_path).await {
+            if existing_meta.file_type().is_file() && existing_meta.len() == offer.size {
+                let local_sha = sha256_file_nofollow_async(&target_path).await?;
                 if local_sha == offer.sha256 {
                     self.emit_finished(
                         from_peer_id,
@@ -596,6 +628,7 @@ impl IncomingTransferManager {
                 ActiveIncomingFile {
                     from_peer_id: from_peer_id.to_owned(),
                     offer: offer.clone(),
+                    resolved_rel: clean_rel.clone(),
                     final_path: target_path,
                     part_path,
                     meta_path,
@@ -629,7 +662,7 @@ impl IncomingTransferManager {
         let mut resolved_rel = clean_rel.clone();
         let mut final_path = target_path;
 
-        if fs::try_exists(&final_path).await.unwrap_or(false) {
+        if fs::symlink_metadata(&final_path).await.is_ok() {
             match policy {
                 DuplicatePolicy::Skip => {
                     self.emit_finished(
@@ -658,7 +691,7 @@ impl IncomingTransferManager {
                 DuplicatePolicy::Rename => {
                     action = FileAcceptAction::Rename;
                     let (new_rel, new_path) =
-                        find_unique_rename(&base_dir, &clean_rel).await?;
+                        find_unique_rename(&canonical_base, &clean_rel).await?;
                     resolved_rel = new_rel;
                     final_path = new_path;
                 }
@@ -671,13 +704,18 @@ impl IncomingTransferManager {
         let part_path = sidecar_path(&final_path, ".klipdrop.part");
         let meta_path = sidecar_path(&final_path, ".klipdrop.meta");
 
+        if is_symlink(&part_path).await? || is_symlink(&meta_path).await? {
+            return Ok(vec![ControlMessage::FileAck {
+                transfer_id: offer.transfer_id,
+                status: FileAckStatus::Error,
+                bytes_received: 0,
+                sha256: String::new(),
+                error: Some("invalid_path".to_owned()),
+            }]);
+        }
+
         write_partial_meta(&meta_path, &offer).await?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&part_path)
-            .await?;
+        let file = create_new_part_file(&part_path).await?;
 
         let key = (from_peer_id.to_owned(), offer.transfer_id);
         self.active_files.insert(
@@ -685,6 +723,7 @@ impl IncomingTransferManager {
             ActiveIncomingFile {
                 from_peer_id: from_peer_id.to_owned(),
                 offer: offer.clone(),
+                resolved_rel: resolved_rel.clone(),
                 final_path,
                 part_path,
                 meta_path,
@@ -740,7 +779,7 @@ impl IncomingTransferManager {
             self.emit_finished(
                 &state.from_peer_id,
                 state.offer.transfer_id,
-                &state.offer.rel_path,
+                &state.resolved_rel,
                 FileAckStatus::Aborted,
                 None,
             );
@@ -761,7 +800,7 @@ impl IncomingTransferManager {
             self.emit_finished(
                 &state.from_peer_id,
                 state.offer.transfer_id,
-                &state.offer.rel_path,
+                &state.resolved_rel,
                 FileAckStatus::Error,
                 None,
             );
@@ -792,7 +831,7 @@ impl IncomingTransferManager {
                 let _ = tx.send(CoreEvent::TransferProgress {
                     peer_id: state.from_peer_id.clone(),
                     transfer_id: state.offer.transfer_id,
-                    rel_path: state.offer.rel_path.clone(),
+                    rel_path: state.resolved_rel.clone(),
                     bytes_transferred: state.bytes_received,
                     total_bytes: state.offer.size,
                 });
@@ -818,7 +857,7 @@ impl IncomingTransferManager {
             self.emit_finished(
                 &state.from_peer_id,
                 state.offer.transfer_id,
-                &state.offer.rel_path,
+                &state.resolved_rel,
                 FileAckStatus::VerifiedSha256,
                 Some(state.final_path),
             );
@@ -835,7 +874,7 @@ impl IncomingTransferManager {
             self.emit_finished(
                 &state.from_peer_id,
                 state.offer.transfer_id,
-                &state.offer.rel_path,
+                &state.resolved_rel,
                 FileAckStatus::HashMismatch,
                 None,
             );
@@ -943,6 +982,97 @@ fn sidecar_path(target: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+async fn is_symlink(path: &Path) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(path).await {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn resolve_safe_target_path(
+    canonical_base: &Path,
+    clean_rel: &str,
+) -> Result<Option<PathBuf>, CoreError> {
+    let segments: Vec<&str> = clean_rel.split('/').collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+
+    let mut cur = canonical_base.to_path_buf();
+    for dir_seg in &segments[..segments.len() - 1] {
+        cur.push(dir_seg);
+        match fs::symlink_metadata(&cur).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let canonical_parent = fs::canonicalize(&cur).await?;
+    if !canonical_parent.starts_with(canonical_base) {
+        return Ok(None);
+    }
+
+    cur.push(segments[segments.len() - 1]);
+    match fs::symlink_metadata(&cur).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    Ok(Some(cur))
+}
+
+async fn open_readonly_nofollow(path: &Path) -> Result<File, CoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(opts.open(path).await?)
+}
+
+async fn sha256_file_nofollow_async(path: &Path) -> Result<String, CoreError> {
+    let mut file = open_readonly_nofollow(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn create_new_part_file(part_path: &Path) -> Result<File, CoreError> {
+    match fs::remove_file(part_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(opts.open(part_path).await?)
+}
+
 async fn write_partial_meta(meta_path: &Path, offer: &FileOfferInfo) -> Result<(), CoreError> {
     let meta = PartialMeta {
         offer_sha256: offer.sha256.clone(),
@@ -950,7 +1080,20 @@ async fn write_partial_meta(meta_path: &Path, offer: &FileOfferInfo) -> Result<(
     };
     let json = serde_json::to_vec(&meta)
         .map_err(|e| CoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
-    fs::write(meta_path, json).await?;
+    match fs::remove_file(meta_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(meta_path).await?;
+    file.write_all(&json).await?;
+    file.flush().await?;
     Ok(())
 }
 
@@ -959,30 +1102,39 @@ async fn try_prepare_resume(
     meta_path: &Path,
     offer: &FileOfferInfo,
 ) -> Result<Option<(u64, Sha256, File)>, CoreError> {
-    let Ok(meta_bytes) = fs::read(meta_path).await else {
+    let Ok(meta_lstat) = fs::symlink_metadata(meta_path).await else {
         return Ok(None);
     };
+    if !meta_lstat.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut meta_file = open_readonly_nofollow(meta_path).await?;
+    let mut meta_bytes = Vec::new();
+    meta_file.read_to_end(&mut meta_bytes).await?;
+
     let Ok(meta) = serde_json::from_slice::<PartialMeta>(&meta_bytes) else {
         return Ok(None);
     };
     if meta.offer_sha256 != offer.sha256 || meta.total_size != offer.size {
         return Ok(None);
     }
-    let Ok(part_meta) = fs::metadata(part_path).await else {
+    let Ok(part_meta) = fs::symlink_metadata(part_path).await else {
         return Ok(None);
     };
-    if !part_meta.is_file() {
+    if !part_meta.file_type().is_file() {
         return Ok(None);
     }
 
     let part_len = part_meta.len().min(offer.size);
     let aligned = (part_len / (CHUNK_SIZE as u64)) * (CHUNK_SIZE as u64);
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(part_path)
-        .await?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(part_path).await?;
     file.set_len(aligned).await?;
     file.seek(SeekFrom::Start(0)).await?;
 
@@ -1024,9 +1176,11 @@ async fn find_unique_rename(
             candidate_path.push(seg);
         }
         let part_path = sidecar_path(&candidate_path, ".klipdrop.part");
-        let exists_main = fs::try_exists(&candidate_path).await.unwrap_or(false);
-        let exists_part = fs::try_exists(&part_path).await.unwrap_or(false);
-        if !exists_main && !exists_part {
+        let meta_path = sidecar_path(&candidate_path, ".klipdrop.meta");
+        let exists_main = fs::symlink_metadata(&candidate_path).await.is_ok();
+        let exists_part = fs::symlink_metadata(&part_path).await.is_ok();
+        let exists_meta = fs::symlink_metadata(&meta_path).await.is_ok();
+        if !exists_main && !exists_part && !exists_meta {
             return Ok((candidate_rel, candidate_path));
         }
     }

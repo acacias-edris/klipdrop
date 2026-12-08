@@ -1,19 +1,23 @@
 import {
   Check,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Image as ImageIcon,
   KeyRound,
   Link2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
 import type { ClipboardItem, ClipboardKind, ConnectionPath } from "../types";
 
 export interface ClipboardCardProps {
   item: ClipboardItem;
   onCopy?: (item: ClipboardItem) => void;
   onOpenUrl?: (url: string) => void;
+  onRevealSensitive?: (itemId: string) => Promise<string | null> | string | null;
+  disableBrowserClipboard?: boolean;
 }
 
 const KIND_LABELS: Record<ClipboardKind, string> = {
@@ -29,6 +33,18 @@ const PATH_COLOR_VARS: Record<ConnectionPath, string> = {
   relay: "var(--status-relay)",
 };
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.host.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function KindIcon({ kind }: { kind: ClipboardKind }) {
   const cls = "size-3.5 shrink-0 text-[var(--text-secondary)]";
   switch (kind) {
@@ -43,9 +59,21 @@ function KindIcon({ kind }: { kind: ClipboardKind }) {
   }
 }
 
-export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
+export function ClipboardCard({
+  item,
+  onCopy,
+  onOpenUrl,
+  onRevealSensitive,
+  disableBrowserClipboard = false,
+}: ClipboardCardProps) {
   const [copied, setCopied] = useState(false);
+  const [revealedText, setRevealedText] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const isSensitive = Boolean(item.sensitive || item.masked);
+
+  useEffect(() => {
+    setRevealedText(null);
+  }, [item.id]);
 
   useEffect(() => {
     return () => {
@@ -56,23 +84,25 @@ export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
   }, []);
 
   const triggerCopy = async () => {
-    try {
-      if (
-        item.kind === "image" &&
-        item.imagePreviewUrl &&
-        typeof navigator !== "undefined" &&
-        navigator.clipboard?.write &&
-        typeof window.ClipboardItem !== "undefined"
-      ) {
-        const res = await fetch(item.imagePreviewUrl);
-        const blob = await res.blob();
-        const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
-        await navigator.clipboard.write([new window.ClipboardItem({ [mime]: blob })]);
-      } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(item.content);
+    if (!disableBrowserClipboard && !item.masked) {
+      try {
+        if (
+          item.kind === "image" &&
+          item.imagePreviewUrl &&
+          typeof navigator !== "undefined" &&
+          navigator.clipboard?.write &&
+          typeof window.ClipboardItem !== "undefined"
+        ) {
+          const res = await fetch(item.imagePreviewUrl);
+          const blob = await res.blob();
+          const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
+          await navigator.clipboard.write([new window.ClipboardItem({ [mime]: blob })]);
+        } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(item.content);
+        }
+      } catch {
+        // Clipboard API may require secure focus; still surface deterministic UI feedback.
       }
-    } catch {
-      // Clipboard API may require secure focus; still surface deterministic UI feedback.
     }
 
     setCopied(true);
@@ -84,6 +114,24 @@ export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
     timerRef.current = window.setTimeout(() => {
       setCopied(false);
     }, 1200);
+  };
+
+  const handleToggleReveal = async (event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (revealedText !== null) {
+      setRevealedText(null);
+      return;
+    }
+    if (onRevealSensitive) {
+      const fetched = await onRevealSensitive(item.id);
+      if (fetched !== null && fetched !== undefined) {
+        setRevealedText(fetched);
+        return;
+      }
+    }
+    if (item.content) {
+      setRevealedText(item.content);
+    }
   };
 
   const handleCardClick = () => {
@@ -169,7 +217,35 @@ export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
         </div>
       </div>
 
-      {item.kind === "otp" ? (
+      {isSensitive ? (
+        <div className="flex items-center justify-between gap-3 rounded-[8px] border-0 bg-[var(--bg-elevated)] px-3 py-2.5">
+          <span
+            translate="no"
+            className="select-text font-mono-data text-[15px] font-semibold tracking-[0.18em] text-[var(--text-primary)]"
+          >
+            {revealedText !== null ? revealedText : "••••••"}
+          </span>
+          <div className="flex items-center gap-2">
+            {(onRevealSensitive || item.content) ? (
+              <button
+                type="button"
+                onClick={(event) => void handleToggleReveal(event)}
+                aria-label={revealedText !== null ? "Hide sensitive text" : "Reveal sensitive text"}
+                className="kd-focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                {revealedText !== null ? (
+                  <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+              </button>
+            ) : null}
+            <span className="select-none text-[12px] text-[var(--text-secondary)]">
+              Copy
+            </span>
+          </div>
+        </div>
+      ) : item.kind === "otp" ? (
         <div className="flex items-center justify-between gap-3 rounded-[8px] border-0 bg-[var(--bg-elevated)] px-3 py-2.5">
           <span
             translate="no"
@@ -189,22 +265,24 @@ export function ClipboardCard({ item, onCopy, onOpenUrl }: ClipboardCardProps) {
           >
             {item.content}
           </p>
-          <a
-            href={item.content}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(event) => {
-              event.stopPropagation();
-              if (onOpenUrl) {
-                event.preventDefault();
-                onOpenUrl(item.content);
-              }
-            }}
-            className="kd-focus-ring inline-flex min-h-[32px] shrink-0 select-none items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
-          >
-            <span>Open Link</span>
-            <ExternalLink className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-          </a>
+          {isSafeHttpUrl(item.content) ? (
+            <a
+              href={item.content}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (onOpenUrl) {
+                  event.preventDefault();
+                  onOpenUrl(item.content);
+                }
+              }}
+              className="kd-focus-ring inline-flex min-h-[32px] shrink-0 select-none items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
+            >
+              <span>Open Link</span>
+              <ExternalLink className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+            </a>
+          ) : null}
         </div>
       ) : item.kind === "image" ? (
         <div className="flex items-center gap-3 px-3 py-1">

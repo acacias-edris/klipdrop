@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use klipdrop_core::identity::LocalIdentity;
 use klipdrop_core::protocol::{
@@ -76,6 +77,18 @@ pub struct DesktopPeer {
     pub is_guest: bool,
 }
 
+pub const SENSITIVE_ITEM_TTL: Duration = Duration::from_secs(60);
+const MAX_STORED_CLIPBOARD_ITEMS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct StoredClipboardItem {
+    pub kind: ClipboardKind,
+    pub text: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+    pub sensitive: bool,
+    pub created_at: Instant,
+}
+
 #[derive(Debug)]
 pub struct RuntimeSnapshot {
     pub room_code: String,
@@ -86,6 +99,8 @@ pub struct RuntimeSnapshot {
     pub peers: HashMap<String, DesktopPeer>,
     pub outgoing_transfers: HashSet<u32>,
     pub saved_paths: HashMap<u32, PathBuf>,
+    pub clipboard_items: HashMap<String, StoredClipboardItem>,
+    pub clipboard_order: VecDeque<String>,
 }
 
 impl RuntimeSnapshot {
@@ -99,7 +114,36 @@ impl RuntimeSnapshot {
             peers: HashMap::new(),
             outgoing_transfers: HashSet::new(),
             saved_paths: HashMap::new(),
+            clipboard_items: HashMap::new(),
+            clipboard_order: VecDeque::new(),
         }
+    }
+
+    pub fn prune_expired_sensitive(&mut self, now: Instant) {
+        self.clipboard_items.retain(|_, item| {
+            !item.sensitive || now.duration_since(item.created_at) < SENSITIVE_ITEM_TTL
+        });
+        self.clipboard_order
+            .retain(|id| self.clipboard_items.contains_key(id));
+    }
+
+    pub fn store_clipboard_item(&mut self, item_id: String, item: StoredClipboardItem) {
+        let now = Instant::now();
+        self.prune_expired_sensitive(now);
+        if !self.clipboard_items.contains_key(&item_id) {
+            self.clipboard_order.push_back(item_id.clone());
+        }
+        self.clipboard_items.insert(item_id, item);
+        while self.clipboard_order.len() > MAX_STORED_CLIPBOARD_ITEMS {
+            if let Some(oldest) = self.clipboard_order.pop_front() {
+                self.clipboard_items.remove(&oldest);
+            }
+        }
+    }
+
+    pub fn get_clipboard_item(&mut self, item_id: &str) -> Option<StoredClipboardItem> {
+        self.prune_expired_sensitive(Instant::now());
+        self.clipboard_items.get(item_id).cloned()
     }
 }
 
@@ -144,6 +188,10 @@ pub enum DesktopUiEvent {
         room_code: String,
     },
     #[serde(rename_all = "camelCase")]
+    PeerJoined {
+        peer: DesktopPeer,
+    },
+    #[serde(rename_all = "camelCase")]
     PeerConnected {
         peer: DesktopPeer,
     },
@@ -168,6 +216,7 @@ pub enum DesktopUiEvent {
         device_name: String,
         path: ConnectionPath,
         sensitive: bool,
+        masked: bool,
         created_at: u64,
         is_local: bool,
     },

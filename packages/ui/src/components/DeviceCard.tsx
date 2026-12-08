@@ -94,7 +94,7 @@ export function DeviceCard({
             </div>
           )}
 
-          {!device.isThisDevice ? (
+          {!device.isThisDevice && !device.isGuest ? (
             <Tooltip.Root>
               <Tooltip.Trigger asChild>
                 <button
@@ -139,6 +139,10 @@ export function DeviceCard({
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
+          ) : device.isGuest ? (
+            <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-relay)]">
+              Guest
+            </span>
           ) : null}
         </div>
 
@@ -169,6 +173,10 @@ export function DeviceCard({
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
+          ) : device.isGuest ? (
+            <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-relay)]">
+              Guest
+            </span>
           ) : null}
         </div>
 

@@ -12,7 +12,7 @@ export const FLAG_EOF = 0x01;
 export const FLAG_INLINE_IMAGE = 0x02;
 export const FLAG_ABORT = 0x04;
 
-export const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+export const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 export type PeerOs = "windows" | "macos" | "linux" | "android" | "ios" | "web";
 
@@ -82,6 +82,21 @@ export type SignalingErrorMessage = SignalingEnvelope<
   { code: string; message: string }
 >;
 
+export type TurnRequestMessage = SignalingEnvelope<
+  "turn_request",
+  { ttl?: number }
+>;
+
+export type TurnCredentialsMessage = SignalingEnvelope<
+  "turn_credentials",
+  TurnCredentialsResponse
+>;
+
+export type WelcomeMessage = SignalingEnvelope<
+  "welcome",
+  { peerId: string; resumeToken: string }
+>;
+
 export type SignalingMessage =
   | JoinRoomMessage
   | PeerJoinedMessage
@@ -89,6 +104,9 @@ export type SignalingMessage =
   | SdpOfferMessage
   | SdpAnswerMessage
   | IceCandidateMessage
+  | TurnRequestMessage
+  | TurnCredentialsMessage
+  | WelcomeMessage
   | SignalingErrorMessage;
 
 export interface IceServerEntry {

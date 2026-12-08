@@ -146,12 +146,15 @@ export function useKlipDropEngine(
   const [hasRemoteHistory, setHasRemoteHistory] = useState(false);
 
   const transportRef = useRef<TransportAdapter | null>(null);
+  const demoSensitiveRef = useRef<Map<string, { text: string; expiresAt: number }>>(new Map());
   const lastTargetPeerIdRef = useRef<string>("");
   const pausedRef = useRef(clipboardPaused);
   const guestActiveRef = useRef(guestModeActive);
+  const hostGuestDropRef = useRef(guestDropEnabled);
   const syncPausedCbRef = useRef(onSyncClipboardPaused);
   pausedRef.current = clipboardPaused;
   guestActiveRef.current = guestModeActive;
+  hostGuestDropRef.current = guestDropEnabled;
   syncPausedCbRef.current = onSyncClipboardPaused;
 
   if (targetDeviceId) {
@@ -170,6 +173,23 @@ export function useKlipDropEngine(
   }, [clipboardPaused]);
 
   useEffect(() => {
+    const hasExpiring = clips.some((c) => c.sensitive || c.expiresAt !== undefined);
+    if (!hasExpiring) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      for (const [id, entry] of demoSensitiveRef.current.entries()) {
+        if (entry.expiresAt <= now) {
+          demoSensitiveRef.current.delete(id);
+        }
+      }
+      setClips((prev) =>
+        prev.filter((c) => c.expiresAt === undefined || c.expiresAt > now)
+      );
+    }, 2_000);
+    return () => window.clearInterval(timer);
+  }, [clips]);
+
+  useEffect(() => {
     if (demoMode) return;
     persistActiveRoom(roomCode);
     let disposed = false;
@@ -184,7 +204,9 @@ export function useKlipDropEngine(
           },
           onRoomReady: (nextCode) => {
             if (disposed) return;
-            setRoomCode(nextCode);
+            const clean = normalizeRoomCode(nextCode);
+            if (!isValidRoomCode(clean)) return;
+            setRoomCode((prev) => (prev === clean ? prev : clean));
           },
           onPeersChanged: (nextPeers) => {
             if (disposed) return;
@@ -266,6 +288,9 @@ export function useKlipDropEngine(
       }
 
       transportRef.current = adapter;
+      if (!guestParam && hostGuestDropRef.current) {
+        await adapter.setHostGuestDropEnabled(true);
+      }
       await adapter.start(roomCode, guestParam);
     };
 
@@ -283,10 +308,19 @@ export function useKlipDropEngine(
     };
   }, [demoMode, guestParam, roomCode]);
 
-  const handleToggleGuestDrop = useCallback((enabled: boolean) => {
-    setGuestDropEnabled(enabled);
-    void transportRef.current?.setHostGuestDropEnabled(enabled);
-  }, []);
+  const handleToggleGuestDrop = useCallback(
+    (enabled: boolean) => {
+      hostGuestDropRef.current = enabled;
+      setGuestDropEnabled(enabled);
+      if (demoMode || guestModeActive) return;
+      // Rotate to a dedicated temporary guest room code (and away from it when disabled)
+      const nextRoom = generateRoomCode();
+      persistActiveRoom(nextRoom);
+      setRoomCode(nextRoom);
+      void transportRef.current?.setHostGuestDropEnabled(enabled);
+    },
+    [demoMode, guestModeActive]
+  );
 
   const handleJoinRoom = useCallback((nextCode: string) => {
     const clean = normalizeRoomCode(nextCode);
@@ -303,7 +337,7 @@ export function useKlipDropEngine(
     (deviceId: string) => {
       setDevices((prev) =>
         prev.map((d) => {
-          if (d.id !== deviceId) return d;
+          if (d.id !== deviceId || d.isGuest) return d;
           const nextTrusted = !d.trusted;
           if (!demoMode) {
             void transportRef.current?.setDeviceTrusted(d.id, d.name, nextTrusted);
@@ -416,21 +450,31 @@ export function useKlipDropEngine(
       }
 
       const kind = detectClipKind(trimmed);
+      const isSensitive = kind === "otp";
       const itemId = safeRandomUUID();
+      const expiresAt = isSensitive ? Date.now() + 60_000 : undefined;
+      if (isSensitive && demoMode) {
+        demoSensitiveRef.current.set(itemId, {
+          text: trimmed,
+          expiresAt: expiresAt ?? Date.now() + 60_000,
+        });
+      }
       const nextClip: ClipboardItem = {
         id: itemId,
         kind,
-        content: trimmed,
+        content: isSensitive ? "" : trimmed,
         sourceDevice: thisDeviceName,
         sourcePath: "lan",
         relativeTime: "Just now",
-        sensitive: kind === "otp",
+        sensitive: isSensitive,
+        masked: isSensitive,
+        expiresAt,
       };
       setClips((prev) => [nextClip, ...prev]);
 
       if (!demoMode && transportRef.current) {
         void transportRef.current
-          .sendTextClip(trimmed, kind, kind === "otp")
+          .sendTextClip(trimmed, kind, isSensitive, itemId)
           .catch((err) => {
             const detail = err instanceof Error ? err.message : String(err);
             toast.error(`Clipboard send failed: ${detail}`);
@@ -446,8 +490,9 @@ export function useKlipDropEngine(
       if (clipboardPaused || guestModeActive) return;
       const mime = file.type || "image/png";
       const previewUrl = URL.createObjectURL(file);
+      const itemId = safeRandomUUID();
       const nextClip: ClipboardItem = {
-        id: safeRandomUUID(),
+        id: itemId,
         kind: "image",
         content: file.name || "pasted_screenshot.png",
         imageCaption: "Pasted screenshot",
@@ -459,7 +504,7 @@ export function useKlipDropEngine(
       };
       setClips((prev) => [nextClip, ...prev]);
       if (!demoMode && transportRef.current) {
-        const sent = await transportRef.current.sendImageClip(file, mime);
+        const sent = await transportRef.current.sendImageClip(file, mime, itemId);
         toast(
           sent > 0
             ? `Synced screenshot to ${sent} peer(s)`
@@ -533,12 +578,56 @@ export function useKlipDropEngine(
     }
   }, []);
 
-  const handleOpenFileInFolder = useCallback((path?: string) => {
-    void transportRef.current?.openFileInFolder?.(path)?.catch((err) => {
+  const handleOpenSaveFolder = useCallback(() => {
+    void transportRef.current?.openSaveFolder?.()?.catch((err) => {
       const detail = err instanceof Error ? err.message : String(err);
       toast.error(`Could not open folder: ${detail}`);
     });
   }, []);
+
+  const handleOpenFileInFolder = useCallback((uiTransferId: string) => {
+    void transportRef.current?.openFileInFolder?.(uiTransferId)?.catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      toast.error(`Could not reveal file: ${detail}`);
+    });
+  }, []);
+
+  const handleCopyClipItem = useCallback(
+    async (item: ClipboardItem) => {
+      if (isDesktop && transportRef.current?.copyItem) {
+        await transportRef.current.copyItem(item.id);
+        return;
+      }
+      if (item.masked) {
+        if (transportRef.current?.copyItem) {
+          await transportRef.current.copyItem(item.id);
+          return;
+        }
+        const secret = demoSensitiveRef.current.get(item.id)?.text ?? item.content;
+        if (secret && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(secret);
+        }
+        return;
+      }
+      if (item.content && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(item.content).catch(() => {});
+      }
+    },
+    [isDesktop]
+  );
+
+  const handleRevealSensitiveItem = useCallback(
+    async (itemId: string): Promise<string | null> => {
+      if (demoMode) {
+        return demoSensitiveRef.current.get(itemId)?.text ?? null;
+      }
+      if (transportRef.current?.revealSensitiveItem) {
+        return transportRef.current.revealSensitiveItem(itemId);
+      }
+      return null;
+    },
+    [demoMode]
+  );
 
   const handleOpenExternalUrl = useCallback((url: string) => {
     if (transportRef.current?.openExternalUrl) {
@@ -599,7 +688,10 @@ export function useKlipDropEngine(
     handleResendTransfer,
     handleToggleDirectOnly,
     handlePickSaveDirectory,
+    handleOpenSaveFolder,
     handleOpenFileInFolder,
     handleOpenExternalUrl,
+    handleCopyClipItem,
+    handleRevealSensitiveItem,
   };
 }

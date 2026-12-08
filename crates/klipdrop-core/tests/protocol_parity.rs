@@ -5,11 +5,12 @@ use klipdrop_core::identity::{
 };
 use klipdrop_core::protocol::{
     decode_control_message, decode_data_frame, encode_control_message, encode_data_frame,
-    format_room_code, is_valid_room_code, sanitize_rel_path, ClipboardKind, ControlMessage,
-    DataChunkHeader, FileAcceptAction, FileAckStatus, IceCandidatePayload, IceServerEntry,
-    IceServerUrls, PeerJoinedPayload, PeerLeftPayload, PeerMetadata, PeerOs, ProtocolError,
-    SdpAnswerPayload, SdpOfferPayload, SignalingBody, SignalingEnvelope, SignalingErrorPayload,
-    SignalingMessage, TurnCredentialsResponse, CHUNK_SIZE, FLAG_EOF, PROTOCOL_VERSION,
+    format_room_code, is_valid_room_code, parse_signaling_frame, sanitize_rel_path,
+    ClipboardKind, ControlMessage, DataChunkHeader, FileAcceptAction, FileAckStatus,
+    IceCandidatePayload, IceServerEntry, IceServerUrls, ParsedSignalingFrame, PeerJoinedPayload,
+    PeerLeftPayload, PeerMetadata, PeerOs, ProtocolError, SdpAnswerPayload, SdpOfferPayload,
+    SignalingBody, SignalingEnvelope, SignalingErrorPayload, SignalingMessage,
+    TurnCredentialsResponse, CHUNK_SIZE, FLAG_EOF, PROTOCOL_VERSION,
 };
 use tempfile::TempDir;
 
@@ -378,4 +379,212 @@ fn path_traversal_guard_and_room_codes() {
     assert!(is_valid_room_code("klp-742"));
     assert_eq!(format_room_code("klp742"), "KLP-742");
     assert!(!is_valid_room_code("KLP042")); // 0 is excluded
+}
+
+#[test]
+fn deserializes_literal_room_broker_and_web_signaling_json() {
+    let raw_peer_joined = r#"{
+        "v": 1,
+        "type": "peer_joined",
+        "room": "KLP742",
+        "from": "broker",
+        "to": null,
+        "ts": 1733691696123,
+        "payload": {
+            "peer": {
+                "peerId": "KD-DEAD-BEEF-CAFE",
+                "deviceName": "Linux Desktop",
+                "os": "linux",
+                "publicKey": "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "guestMode": false
+            },
+            "roster": [
+                {
+                    "peerId": "KD-AAAA-BBBB-CCCC",
+                    "deviceName": "Android Chrome",
+                    "os": "android",
+                    "publicKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                    "guestMode": false
+                },
+                {
+                    "peerId": "KD-DEAD-BEEF-CAFE",
+                    "deviceName": "Linux Desktop",
+                    "os": "linux",
+                    "publicKey": "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "guestMode": false
+                }
+            ]
+        }
+    }"#;
+    let parsed_joined: SignalingMessage =
+        serde_json::from_str(raw_peer_joined).expect("deserialize literal peer_joined");
+    match parsed_joined.body {
+        SignalingBody::PeerJoined(p) => {
+            assert_eq!(p.peer.peer_id, "KD-DEAD-BEEF-CAFE");
+            assert_eq!(p.roster.len(), 2);
+            assert_eq!(p.roster[0].os, PeerOs::Android);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+
+    let raw_sdp_offer = r#"{
+        "v": 1,
+        "type": "sdp_offer",
+        "room": "KLP742",
+        "from": "KD-AAAA-BBBB-CCCC",
+        "to": "KD-DEAD-BEEF-CAFE",
+        "ts": 1733691696456,
+        "payload": {
+            "type": "offer",
+            "sdp": "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n"
+        }
+    }"#;
+    let parsed_offer: SignalingMessage =
+        serde_json::from_str(raw_sdp_offer).expect("deserialize literal sdp_offer");
+    assert!(matches!(parsed_offer.body, SignalingBody::SdpOffer(_)));
+
+    let raw_sdp_answer = r#"{
+        "v": 1,
+        "type": "sdp_answer",
+        "room": "KLP742",
+        "from": "KD-DEAD-BEEF-CAFE",
+        "to": "KD-AAAA-BBBB-CCCC",
+        "ts": 1733691696789,
+        "payload": {
+            "type": "answer",
+            "sdp": "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\ns=-\r\n"
+        }
+    }"#;
+    let parsed_answer: SignalingMessage =
+        serde_json::from_str(raw_sdp_answer).expect("deserialize literal sdp_answer");
+    assert!(matches!(parsed_answer.body, SignalingBody::SdpAnswer(_)));
+
+    let raw_ice = r#"{
+        "v": 1,
+        "type": "ice_candidate",
+        "room": "KLP742",
+        "from": "KD-AAAA-BBBB-CCCC",
+        "to": "KD-DEAD-BEEF-CAFE",
+        "ts": 1733691696999,
+        "payload": {
+            "candidate": "candidate:1 1 udp 2122260223 192.168.1.10 54321 typ host generation 0 ufrag abcd network-id 1",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0,
+            "usernameFragment": "abcd"
+        }
+    }"#;
+    let parsed_ice: SignalingMessage =
+        serde_json::from_str(raw_ice).expect("deserialize literal ice_candidate");
+    assert!(matches!(parsed_ice.body, SignalingBody::IceCandidate(_)));
+
+    let raw_peer_left = r#"{
+        "v": 1,
+        "type": "peer_left",
+        "room": "KLP742",
+        "from": "broker",
+        "to": null,
+        "ts": 1733691697000,
+        "payload": {
+            "peerId": "KD-AAAA-BBBB-CCCC",
+            "roster": []
+        }
+    }"#;
+    let parsed_left: SignalingMessage =
+        serde_json::from_str(raw_peer_left).expect("deserialize literal peer_left");
+    assert!(matches!(parsed_left.body, SignalingBody::PeerLeft(_)));
+
+    let raw_error = r#"{
+        "v": 1,
+        "type": "error",
+        "room": "KLP742",
+        "from": "broker",
+        "to": null,
+        "ts": 1733691697100,
+        "payload": {
+            "code": "peer_not_found",
+            "message": "Target peer is not in room"
+        }
+    }"#;
+    let parsed_err: SignalingMessage =
+        serde_json::from_str(raw_error).expect("deserialize literal error");
+    assert!(matches!(parsed_err.body, SignalingBody::Error(_)));
+}
+
+#[test]
+fn deserializes_resilient_signaling_and_turn_edge_cases() {
+    // Missing/null/empty fields, unknown OS fallback, float ts, null ICE optionals.
+    let raw_http_lan_joined = r#"{
+        "v": 1,
+        "type": "peer_joined",
+        "room": "KLP742",
+        "from": "broker",
+        "to": null,
+        "ts": 1733691696123.0,
+        "payload": {
+            "peer": {
+                "peerId": "KD-9999-8888-7777",
+                "deviceName": "Unknown LAN Tablet",
+                "os": "chromeos",
+                "publicKey": null
+            },
+            "roster": [
+                {
+                    "peerId": "KD-9999-8888-7777",
+                    "deviceName": "Unknown LAN Tablet",
+                    "os": "chromeos",
+                    "publicKey": ""
+                }
+            ]
+        }
+    }"#;
+    let parsed = parse_signaling_frame(raw_http_lan_joined).expect("lenient peer_joined parse");
+    match parsed {
+        ParsedSignalingFrame::Message(sig) => match sig.body {
+            SignalingBody::PeerJoined(payload) => {
+                assert_eq!(payload.peer.os, PeerOs::Web);
+                assert_eq!(payload.peer.public_key, "");
+                assert!(!payload.peer.guest_mode);
+                assert_eq!(sig.ts, 1733691696123);
+            }
+            other => panic!("unexpected signaling body: {other:?}"),
+        },
+        other => panic!("unexpected frame result: {other:?}"),
+    }
+
+    let raw_ice_nulls = r#"{
+        "v": 1,
+        "type": "ice_candidate",
+        "room": "KLP742",
+        "from": "KD-9999-8888-7777",
+        "to": "KD-1111-2222-3333",
+        "ts": 1733691696500,
+        "payload": {
+            "candidate": "",
+            "sdpMid": null,
+            "sdpMLineIndex": null,
+            "usernameFragment": null
+        }
+    }"#;
+    let parsed_ice: SignalingMessage =
+        serde_json::from_str(raw_ice_nulls).expect("deserialize end-of-candidates ice_candidate");
+    assert!(matches!(parsed_ice.body, SignalingBody::IceCandidate(_)));
+
+    let minimal_turn: TurnCredentialsResponse =
+        serde_json::from_str(r#"{ "iceServers": [] }"#).expect("minimal turn response");
+    assert_eq!(minimal_turn.ttl, 3600);
+    assert_eq!(minimal_turn.relay_cap_mb, 1024);
+
+    let raw_unknown = r#"{
+        "v": 1,
+        "type": "future_room_notice",
+        "room": "KLP742",
+        "from": "broker",
+        "to": null,
+        "ts": 1733691697999,
+        "payload": { "hello": "world" }
+    }"#;
+    assert_eq!(
+        parse_signaling_frame(raw_unknown).expect("unknown type must not fail"),
+        ParsedSignalingFrame::UnknownType("future_room_notice".to_owned())
+    );
 }

@@ -17,25 +17,27 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState, RTCSessionDescription, RTCStatsReportEntry, SettingEngineBuilder,
-    StatsSelector,
+    RTCIceCandidateInit, RTCIceCandidateType, RTCIceConnectionState, RTCIceGatheringState,
+    RTCIceServer, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, RTCSessionDescription, RTCSignalingState, RTCStatsReportEntry,
+    SettingEngineBuilder, StatsSelector,
 };
 use rtc::statistics::stats::ice_candidate_pair::RTCStatsIceCandidatePairState;
 
 use crate::discovery::{lan_ws_config, IncomingLanSignal};
 use crate::identity::{generate_nonce, verify_hello, HelloAuth, LocalIdentity, TrustedDeviceStore};
 use crate::protocol::{
-    decode_control_message, decode_data_frame, encode_control_message, unix_timestamp_ms,
-    utc_date_string, ClipboardKind, ConnectionPath, ControlMessage, DuplicatePolicy,
-    FileAcceptAction, FileAckStatus, IceCandidatePayload, IceServerEntry, PeerMetadata,
-    SdpAnswerPayload, SdpOfferPayload, SignalingBody, SignalingMessage, TurnCredentialsResponse,
+    decode_control_message, decode_data_frame, encode_control_message, parse_signaling_frame,
+    unix_timestamp_ms, utc_date_string, ClipboardKind, ConnectionPath, ControlMessage,
+    DuplicatePolicy, FileAcceptAction, FileAckStatus, IceCandidatePayload, IceServerEntry,
+    ParsedSignalingFrame, PeerMetadata, SdpAnswerPayload, SdpOfferPayload, SignalingBody,
+    SignalingMessage, TurnCredentialsResponse, TurnRequestPayload,
     LARGE_FILE_DIRECT_THRESHOLD_BYTES, MAX_SIGNALING_FRAME_BYTES, RELAY_DAILY_LIMIT_MB,
 };
 use crate::transfer::{
     send_file_with_handshake, sha256_bytes_hex, stream_inline_image_frames, CancelFlag,
     DataChannelSink, FileAcceptInfo, FileAckInfo, FileOfferInfo, IncomingTransferManager,
-    OutgoingTransferWaiters,
+    OfferGateResult, OutgoingTransferWaiters,
 };
 use crate::{CoreError, CoreEvent};
 
@@ -302,6 +304,7 @@ pub async fn fetch_ice_servers(
     };
 
     let url = format!("{}/api/turn-credentials", http_base.trim_end_matches('/'));
+    eprintln!("[klipdrop] POST {url} room={room_code}");
     let resp = match client
         .post(&url)
         .json(&serde_json::json!({ "room": room_code }))
@@ -309,11 +312,22 @@ pub async fn fetch_ice_servers(
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return (fallback, RELAY_DAILY_LIMIT_MB),
+        Ok(r) => {
+            eprintln!("[klipdrop] turn-credentials HTTP {} (using STUN fallback)", r.status());
+            return (fallback, RELAY_DAILY_LIMIT_MB);
+        }
+        Err(err) => {
+            eprintln!("[klipdrop] turn-credentials request failed: {err} (using STUN fallback)");
+            return (fallback, RELAY_DAILY_LIMIT_MB);
+        }
     };
 
-    let Ok(parsed) = resp.json::<TurnCredentialsResponse>().await else {
-        return (fallback, RELAY_DAILY_LIMIT_MB);
+    let parsed = match resp.json::<TurnCredentialsResponse>().await {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("[klipdrop] turn-credentials JSON parse error: {err} (using STUN fallback)");
+            return (fallback, RELAY_DAILY_LIMIT_MB);
+        }
     };
 
     let cap_mb = if parsed.relay_cap_mb > 0 {
@@ -430,23 +444,55 @@ struct PeerHandler {
 #[async_trait]
 impl PeerConnectionEventHandler for PeerHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        if let Ok(init) = event.candidate.to_json() {
-            let msg = SignalingMessage::new(
-                self.room_code.clone(),
-                self.local_device_id.clone(),
-                Some(self.peer_id.clone()),
-                SignalingBody::IceCandidate(IceCandidatePayload {
-                    candidate: init.candidate,
-                    sdp_mid: init.sdp_mid,
-                    sdp_m_line_index: init.sdp_mline_index.map(u32::from),
-                    username_fragment: init.username_fragment,
-                }),
-            );
-            let _ = self.internal_tx.send(InternalEvent::SignalOut(msg));
+        match event.candidate.to_json() {
+            Ok(init) => {
+                eprintln!(
+                    "[klipdrop] local ICE candidate peer={} mid={:?} idx={:?} cand_len={}",
+                    self.peer_id,
+                    init.sdp_mid,
+                    init.sdp_mline_index,
+                    init.candidate.len()
+                );
+                let msg = SignalingMessage::new(
+                    self.room_code.clone(),
+                    self.local_device_id.clone(),
+                    Some(self.peer_id.clone()),
+                    SignalingBody::IceCandidate(IceCandidatePayload {
+                        candidate: init.candidate,
+                        sdp_mid: init.sdp_mid,
+                        sdp_m_line_index: init.sdp_mline_index.map(u32::from),
+                        username_fragment: init.username_fragment,
+                    }),
+                );
+                let _ = self.internal_tx.send(InternalEvent::SignalOut(msg));
+            }
+            Err(err) => {
+                eprintln!("[klipdrop] failed to serialize local ICE candidate peer={}: {err}", self.peer_id);
+            }
         }
     }
 
+    async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+        eprintln!(
+            "[klipdrop] ICE candidate error peer={} code={} text={} url={}",
+            self.peer_id, event.error_code, event.error_text, event.url
+        );
+    }
+
+    async fn on_signaling_state_change(&self, state: RTCSignalingState) {
+        eprintln!("[klipdrop] WebRTC signaling state peer={} state={state:?}", self.peer_id);
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        eprintln!("[klipdrop] ICE connection state peer={} state={state:?}", self.peer_id);
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        eprintln!("[klipdrop] ICE gathering state peer={} state={state:?}", self.peer_id);
+    }
+
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        eprintln!("[klipdrop] WebRTC connection state peer={} state={state:?}", self.peer_id);
         let _ = self.internal_tx.send(InternalEvent::ConnectionState {
             peer_id: self.peer_id.clone(),
             state,
@@ -454,6 +500,7 @@ impl PeerConnectionEventHandler for PeerHandler {
     }
 
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        eprintln!("[klipdrop] remote DataChannel event peer={}", self.peer_id);
         spawn_datachannel_loop(self.peer_id.clone(), dc, self.internal_tx.clone());
     }
 }
@@ -528,6 +575,10 @@ struct PeerManagerInner {
     is_local_lan: bool,
     signal_out_tx: Option<mpsc::UnboundedSender<String>>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    turn_requested_for_room: bool,
+    turn_waiters: Vec<oneshot::Sender<()>>,
+    turn_refresh_task: Option<JoinHandle<()>>,
+    resume_token: Option<String>,
 }
 
 pub struct PeerManager {
@@ -571,6 +622,10 @@ impl PeerManager {
             is_local_lan: false,
             signal_out_tx: None,
             internal_tx: internal_tx.clone(),
+            turn_requested_for_room: false,
+            turn_waiters: Vec::new(),
+            turn_refresh_task: None,
+            resume_token: None,
         }));
 
         let loop_inner = inner.clone();
@@ -638,10 +693,11 @@ impl PeerManager {
 
         let inner_clone = self.inner.clone();
         let ws_url = format!(
-            "{}/ws?room={}&peerId={}",
+            "{}/ws?room={}&peerId={}{}",
             ws_base.trim_end_matches('/'),
             room_code,
-            local_meta.peer_id
+            local_meta.peer_id,
+            if guest_mode { "&guest=1" } else { "" }
         );
         let task = tokio::spawn(async move {
             run_cloudflare_ws_loop(
@@ -717,15 +773,10 @@ impl PeerManager {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-        let events_tx;
         {
             let mut guard = self.inner.lock().await;
             guard.signal_out_tx = Some(out_tx.clone());
-            events_tx = guard.events_tx.clone();
         }
-        let _ = events_tx.send(CoreEvent::RoomReady {
-            room_code: room_code.clone(),
-        });
 
         let join = SignalingMessage::new(
             room_code,
@@ -747,7 +798,9 @@ impl PeerManager {
                         if text.len() > MAX_SIGNALING_FRAME_BYTES {
                             continue;
                         }
-                        if write.send(WsMessage::Text(text.into())).await.is_err() {
+                        eprintln!("[klipdrop] -> [lan-ws] signaling {}", summarize_outgoing_signaling_json(&text));
+                        if let Err(err) = write.send(WsMessage::Text(text.into())).await {
+                            eprintln!("[klipdrop] [lan-ws] send error: {err}");
                             break;
                         }
                     }
@@ -759,16 +812,20 @@ impl PeerManager {
                                     let _ = write.send(WsMessage::Text("pong".into())).await;
                                     continue;
                                 }
-                                if text.len() > MAX_SIGNALING_FRAME_BYTES {
-                                    continue;
-                                }
-                                if let Ok(sig) = serde_json::from_str::<SignalingMessage>(&text) {
-                                    if let Err(err) = handle_signaling_message(&inner_clone, sig).await {
-                                        tracing::debug!("LAN signaling handle error: {err}");
-                                    }
-                                }
+                                process_incoming_signaling_text(&inner_clone, "lan-ws", &text).await;
                             }
-                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(WsMessage::Close(frame))) => {
+                                eprintln!("[klipdrop] [lan-ws] closed frame={frame:?}");
+                                break;
+                            }
+                            None => {
+                                eprintln!("[klipdrop] [lan-ws] stream ended");
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                eprintln!("[klipdrop] [lan-ws] read error: {err}");
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -782,12 +839,24 @@ impl PeerManager {
         if let Some(task) = self.ws_task.take() {
             task.abort();
         }
-        let sessions = {
+        let (sessions, refresh_task, waiters) = {
             let mut guard = self.inner.lock().await;
             guard.signal_out_tx = None;
             guard.room_code.clear();
-            std::mem::take(&mut guard.sessions)
+            guard.turn_requested_for_room = false;
+            guard.resume_token = None;
+            (
+                std::mem::take(&mut guard.sessions),
+                guard.turn_refresh_task.take(),
+                std::mem::take(&mut guard.turn_waiters),
+            )
         };
+        if let Some(task) = refresh_task {
+            task.abort();
+        }
+        for tx in waiters {
+            let _ = tx.send(());
+        }
         for (_, session) in sessions {
             close_session_handles(session).await;
         }
@@ -810,7 +879,8 @@ impl PeerManager {
             };
             let mut targets = Vec::new();
             for (peer_id, s) in &guard.sessions {
-                if !s.verified || s.is_guest_peer {
+                if !s.verified || s.is_guest_peer || (guard.host_guest_drop_enabled && !s.trusted)
+                {
                     continue;
                 }
                 if let Some(ctrl) = &s.control_channel {
@@ -1057,7 +1127,10 @@ impl PeerManager {
             let mut guard = self.inner.lock().await;
             guard.host_guest_drop_enabled = enabled;
             if enabled {
-                for s in guard.sessions.values() {
+                for s in guard.sessions.values_mut() {
+                    if !s.trusted {
+                        s.is_guest_peer = true;
+                    }
                     if s.is_guest_peer {
                         if let Some(ctrl) = &s.control_channel {
                             targets.push(ctrl.clone());
@@ -1089,10 +1162,11 @@ impl PeerManager {
     ) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().await;
         if trusted {
-            let is_blocked_peer = guard.sessions.values().any(|s| {
-                s.meta.public_key == public_key
-                    && (s.is_guest_peer || s.auth_kind == Some(HelloAuth::HttpLanFallback))
-            });
+            let is_blocked_peer = guard.host_guest_drop_enabled
+                || guard.sessions.values().any(|s| {
+                    (s.meta.public_key == public_key || s.meta.peer_id == device_id)
+                        && (s.is_guest_peer || s.auth_kind == Some(HelloAuth::HttpLanFallback))
+                });
             if is_blocked_peer {
                 return Err(CoreError::Identity(
                     "guest or unauthenticated HTTP-LAN peers cannot be persisted as trusted"
@@ -1146,6 +1220,181 @@ fn local_peer_metadata(identity: &LocalIdentity, guest_mode: bool) -> PeerMetada
     }
 }
 
+fn signaling_summary(msg: &SignalingMessage) -> (&'static str, String) {
+    match &msg.body {
+        SignalingBody::JoinRoom(meta) => ("join_room", format!("peer={}", meta.peer_id)),
+        SignalingBody::PeerJoined(p) => (
+            "peer_joined",
+            format!("peer={} roster={}", p.peer.peer_id, p.roster.len()),
+        ),
+        SignalingBody::PeerLeft(p) => (
+            "peer_left",
+            format!("peer={} roster={}", p.peer_id, p.roster.len()),
+        ),
+        SignalingBody::SdpOffer(o) => ("sdp_offer", format!("sdp_bytes={}", o.sdp.len())),
+        SignalingBody::SdpAnswer(a) => ("sdp_answer", format!("sdp_bytes={}", a.sdp.len())),
+        SignalingBody::IceCandidate(c) => (
+            "ice_candidate",
+            format!("mid={:?} idx={:?}", c.sdp_mid, c.sdp_m_line_index),
+        ),
+        SignalingBody::TurnRequest(_) => ("turn_request", String::new()),
+        SignalingBody::TurnCredentials(t) => (
+            "turn_credentials",
+            format!("ttl={} servers={}", t.ttl, t.ice_servers.len()),
+        ),
+        SignalingBody::Welcome(w) => ("welcome", format!("peer={}", w.peer_id)),
+        SignalingBody::Error(e) => ("error", format!("code={} msg={}", e.code, e.message)),
+    }
+}
+
+fn summarize_outgoing_signaling_json(json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(val) => {
+            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let to = val.get("to").and_then(|v| v.as_str()).unwrap_or("null");
+            format!("type={kind} to={to}")
+        }
+        Err(_) => format!("len={}", json.len()),
+    }
+}
+
+async fn process_incoming_signaling_text(
+    inner: &Arc<Mutex<PeerManagerInner>>,
+    transport_label: &str,
+    text: &str,
+) {
+    if text.len() > MAX_SIGNALING_FRAME_BYTES {
+        eprintln!(
+            "[klipdrop] [{transport_label}] dropping oversized signaling frame ({} bytes)",
+            text.len()
+        );
+        return;
+    }
+
+    match parse_signaling_frame(text) {
+        Ok(ParsedSignalingFrame::Message(sig)) => {
+            let (kind, detail) = signaling_summary(&sig);
+            eprintln!(
+                "[klipdrop] <- [{transport_label}] signaling type={kind} from={} to={:?} {detail}",
+                sig.from, sig.to
+            );
+            if let Err(err) = handle_signaling_message(inner, sig).await {
+                eprintln!("[klipdrop] [{transport_label}] signaling handle error: {err}");
+            }
+        }
+        Ok(ParsedSignalingFrame::UnknownType(kind)) => {
+            eprintln!(
+                "[klipdrop] <- [{transport_label}] ignoring unknown signaling type={kind} raw={text}"
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "[klipdrop] <- [{transport_label}] signaling JSON parse error: {err} raw={text}"
+            );
+        }
+    }
+}
+
+async fn run_cloudflare_ws_once(
+    ws_url: &str,
+    room_code: &str,
+    local_meta: &PeerMetadata,
+    inner: &Arc<Mutex<PeerManagerInner>>,
+    out_rx: &mut mpsc::UnboundedReceiver<String>,
+) -> bool {
+    let effective_ws_url = {
+        let guard = inner.lock().await;
+        if let Some(ref token) = guard.resume_token {
+            format!("{ws_url}&resumeToken={token}")
+        } else {
+            ws_url.to_owned()
+        }
+    };
+    eprintln!(
+        "[klipdrop] [cf-ws] connecting url={effective_ws_url} room={room_code} peer={}",
+        local_meta.peer_id
+    );
+    let ws_stream = match tokio_tungstenite::connect_async(&effective_ws_url).await {
+        Ok((ws_stream, _)) => ws_stream,
+        Err(err) => {
+            eprintln!("[klipdrop] [cf-ws] connect failed: {err}");
+            return true;
+        }
+    };
+
+    eprintln!(
+        "[klipdrop] [cf-ws] connected room={room_code} peer={}",
+        local_meta.peer_id
+    );
+    let (mut write, mut read) = ws_stream.split();
+    let join = SignalingMessage::new(
+        room_code.to_owned(),
+        local_meta.peer_id.clone(),
+        None,
+        SignalingBody::JoinRoom(local_meta.clone()),
+    );
+    if let Ok(text) = serde_json::to_string(&join) {
+        eprintln!(
+            "[klipdrop] -> [cf-ws] signaling type=join_room room={room_code} peer={}",
+            local_meta.peer_id
+        );
+        if let Err(err) = write.send(WsMessage::Text(text.into())).await {
+            eprintln!("[klipdrop] [cf-ws] failed to send join_room: {err}");
+            return true;
+        }
+    }
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.tick().await; // skip immediate tick
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if let Err(err) = write.send(WsMessage::Text("ping".into())).await {
+                    eprintln!("[klipdrop] [cf-ws] ping send error: {err}");
+                    return true;
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(text) = maybe_out else {
+                    eprintln!("[klipdrop] [cf-ws] outbound channel closed; shutting down WS loop");
+                    return false;
+                };
+                if text.len() > MAX_SIGNALING_FRAME_BYTES {
+                    eprintln!("[klipdrop] [cf-ws] dropping oversized outbound frame ({} bytes)", text.len());
+                    continue;
+                }
+                eprintln!("[klipdrop] -> [cf-ws] signaling {}", summarize_outgoing_signaling_json(&text));
+                if let Err(err) = write.send(WsMessage::Text(text.into())).await {
+                    eprintln!("[klipdrop] [cf-ws] outbound send error: {err}");
+                    return true;
+                }
+            }
+            maybe_in = read.next() => {
+                match maybe_in {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if text == "pong" { continue; }
+                        process_incoming_signaling_text(inner, "cf-ws", &text).await;
+                    }
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        eprintln!("[klipdrop] [cf-ws] closed by server frame={frame:?}");
+                        return true;
+                    }
+                    None => {
+                        eprintln!("[klipdrop] [cf-ws] stream ended (EOF)");
+                        return true;
+                    }
+                    Some(Err(err)) => {
+                        eprintln!("[klipdrop] [cf-ws] read error: {err}");
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 async fn run_cloudflare_ws_loop(
     ws_url: String,
     room_code: String,
@@ -1156,66 +1405,14 @@ async fn run_cloudflare_ws_loop(
 ) {
     let mut attempt: u32 = 0;
     loop {
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
-                attempt = 0;
-                let (mut write, mut read) = ws_stream.split();
-                let join = SignalingMessage::new(
-                    room_code.clone(),
-                    local_meta.peer_id.clone(),
-                    None,
-                    SignalingBody::JoinRoom(local_meta.clone()),
-                );
-                if let Ok(text) = serde_json::to_string(&join) {
-                    if write.send(WsMessage::Text(text.into())).await.is_err() {
-                        continue;
-                    }
-                }
-
-                let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
-                ping_interval.tick().await; // skip immediate tick
-
-                loop {
-                    tokio::select! {
-                        _ = ping_interval.tick() => {
-                            if write.send(WsMessage::Text("ping".into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        maybe_out = out_rx.recv() => {
-                            let Some(text) = maybe_out else { return; };
-                            if text.len() > MAX_SIGNALING_FRAME_BYTES {
-                                continue;
-                            }
-                            if write.send(WsMessage::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        maybe_in = read.next() => {
-                            match maybe_in {
-                                Some(Ok(WsMessage::Text(text))) => {
-                                    if text == "pong" { continue; }
-                                    if text.len() > MAX_SIGNALING_FRAME_BYTES { continue; }
-                                    if let Ok(sig) = serde_json::from_str::<SignalingMessage>(&text) {
-                                        if let Err(err) = handle_signaling_message(&inner, sig).await {
-                                            tracing::debug!("WS signaling handle error: {err}");
-                                        }
-                                    }
-                                }
-                                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::debug!("Cloudflare WS connect failed: {err}");
-            }
+        let should_retry =
+            run_cloudflare_ws_once(&ws_url, &room_code, &local_meta, &inner, &mut out_rx).await;
+        if !should_retry {
+            return;
         }
-
         let delay_ms = (500u64.saturating_mul(1u64 << attempt.min(6))).min(8_000);
         attempt = attempt.saturating_add(1).min(6);
+        eprintln!("[klipdrop] [cf-ws] reconnecting in {delay_ms}ms (attempt={attempt})");
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 }
@@ -1225,13 +1422,51 @@ async fn handle_signaling_message(
     msg: SignalingMessage,
 ) -> Result<(), CoreError> {
     match msg.body {
+        SignalingBody::Welcome(welcome) => {
+            inner.lock().await.resume_token = Some(welcome.resume_token);
+        }
         SignalingBody::JoinRoom(peer) => {
             // LAN WS direct signaling sends join_room directly between peers.
             ensure_peer_session(inner, peer).await?;
         }
         SignalingBody::PeerJoined(payload) => {
-            let local_id = { inner.lock().await.identity.device_id.clone() };
-            let self_joined = payload.peer.peer_id == local_id;
+            let (local_id, wait_rx) = {
+                let mut guard = inner.lock().await;
+                let local_id = guard.identity.device_id.clone();
+                let mut rx_opt = None;
+                if !guard.is_local_lan
+                    && payload.roster.len() >= 2
+                    && !guard.turn_requested_for_room
+                    && !guard.relay_budget.is_cap_reached(guard.relay_cap_mb)
+                    && !guard.relay_budget.direct_only_large_files()
+                {
+                    guard.turn_requested_for_room = true;
+                    let (tx, rx) = oneshot::channel();
+                    guard.turn_waiters.push(tx);
+                    let req = SignalingMessage::new(
+                        guard.room_code.clone(),
+                        local_id.clone(),
+                        None,
+                        SignalingBody::TurnRequest(TurnRequestPayload { ttl: None }),
+                    );
+                    if let (Some(out_tx), Ok(json)) =
+                        (&guard.signal_out_tx, serde_json::to_string(&req))
+                    {
+                        let _ = out_tx.send(json);
+                    }
+                    rx_opt = Some(rx);
+                }
+                (local_id, rx_opt)
+            };
+            if let Some(rx) = wait_rx {
+                let _ = tokio::time::timeout(Duration::from_millis(1500), rx).await;
+            }
+            let joined_id = payload.peer.peer_id.clone();
+            let self_joined = joined_id == local_id;
+            eprintln!(
+                "[klipdrop] peer_joined joined={joined_id} self_joined={self_joined} roster_len={} local={local_id}",
+                payload.roster.len()
+            );
             for peer in payload.roster {
                 if peer.peer_id == local_id {
                     continue;
@@ -1239,19 +1474,121 @@ async fn handle_signaling_message(
                 let stale = {
                     let guard = inner.lock().await;
                     if let Some(existing) = guard.sessions.get(&peer.peer_id) {
-                        self_joined
-                            && (existing.control_channel.is_none() || existing.data_channel.is_none())
+                        let missing_channels =
+                            existing.control_channel.is_none() || existing.data_channel.is_none();
+                        let peer_rejoined = joined_id == peer.peer_id;
+                        peer_rejoined || (self_joined && missing_channels)
                     } else {
                         false
                     }
                 };
                 if stale {
+                    eprintln!(
+                        "[klipdrop] resetting stale session peer={} before fresh negotiation",
+                        peer.peer_id
+                    );
                     remove_and_close_peer(inner, &peer.peer_id).await;
                 }
                 ensure_peer_session(inner, peer).await?;
             }
         }
+        SignalingBody::TurnRequest(_) => {}
+        SignalingBody::TurnCredentials(resp) => {
+            let (rtc_servers, pcs_to_update, prev_refresh, waiters) = {
+                let mut guard = inner.lock().await;
+                let cap_mb = if resp.relay_cap_mb > 0 {
+                    resp.relay_cap_mb
+                } else {
+                    RELAY_DAILY_LIMIT_MB
+                };
+                guard.relay_cap_mb = cap_mb;
+                let mut servers = if resp.ice_servers.is_empty() {
+                    vec![IceServerEntry {
+                        urls: crate::protocol::IceServerUrls::Multiple(vec![
+                            DEFAULT_STUN_URL.to_owned(),
+                        ]),
+                        username: None,
+                        credential: None,
+                    }]
+                } else {
+                    resp.ice_servers.clone()
+                };
+                if guard.relay_budget.is_cap_reached(cap_mb)
+                    || guard.relay_budget.direct_only_large_files()
+                {
+                    servers = strip_turn_servers(servers);
+                    if servers.is_empty() {
+                        servers.push(IceServerEntry {
+                            urls: crate::protocol::IceServerUrls::Multiple(vec![
+                                DEFAULT_STUN_URL.to_owned(),
+                            ]),
+                            username: None,
+                            credential: None,
+                        });
+                    }
+                }
+                let has_turn = servers.iter().any(|entry| {
+                    entry.urls.as_vec().iter().any(|u| {
+                        let lower = u.to_ascii_lowercase();
+                        lower.starts_with("turn:") || lower.starts_with("turns:")
+                    })
+                });
+                let rtc_servers = to_rtc_ice_servers(&servers);
+                guard.ice_servers = rtc_servers.clone();
+
+                let pcs: Vec<Arc<dyn PeerConnection>> = guard
+                    .sessions
+                    .values()
+                    .filter(|s| !s.is_local_lan)
+                    .map(|s| s.pc.clone())
+                    .collect();
+
+                let prev_refresh = guard.turn_refresh_task.take();
+                if has_turn && !guard.is_local_lan && !guard.room_code.is_empty() {
+                    let ttl_secs = if resp.ttl > 0 { resp.ttl } else { 600 };
+                    let refresh_secs = ((ttl_secs as f64) * 0.8).max(15.0) as u64;
+                    let refresh_inner = inner.clone();
+                    guard.turn_refresh_task = Some(tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(refresh_secs)).await;
+                        let guard = refresh_inner.lock().await;
+                        if guard.is_local_lan || guard.room_code.is_empty() {
+                            return;
+                        }
+                        let req = SignalingMessage::new(
+                            guard.room_code.clone(),
+                            guard.identity.device_id.clone(),
+                            None,
+                            SignalingBody::TurnRequest(TurnRequestPayload { ttl: None }),
+                        );
+                        if let (Some(tx), Ok(json)) =
+                            (&guard.signal_out_tx, serde_json::to_string(&req))
+                        {
+                            let _ = tx.send(json);
+                        }
+                    }));
+                }
+
+                let waiters = std::mem::take(&mut guard.turn_waiters);
+                (rtc_servers, pcs, prev_refresh, waiters)
+            };
+
+            if let Some(task) = prev_refresh {
+                task.abort();
+            }
+            for tx in waiters {
+                let _ = tx.send(());
+            }
+            for pc in pcs_to_update {
+                let cfg = RTCConfigurationBuilder::default()
+                    .with_ice_servers(rtc_servers.clone())
+                    .build();
+                if let Err(err) = pc.set_configuration(cfg).await {
+                    eprintln!("[klipdrop] set_configuration error: {err}");
+                }
+            }
+        }
         SignalingBody::PeerLeft(payload) => {
+            eprintln!("[klipdrop] peer_left peer={}", payload.peer_id);
             remove_and_close_peer(inner, &payload.peer_id).await;
         }
         SignalingBody::SdpOffer(offer) => {
@@ -1259,8 +1596,16 @@ async fn handle_signaling_message(
                 let guard = inner.lock().await;
                 guard.sessions.get(&msg.from).map(|s| s.pc.clone())
             };
-            let Some(pc) = pc else { return Ok(()); };
+            let Some(pc) = pc else {
+                eprintln!("[klipdrop] ignoring sdp_offer from={}: no active session", msg.from);
+                return Ok(());
+            };
 
+            eprintln!(
+                "[klipdrop] received sdp_offer from={} sdp_bytes={}",
+                msg.from,
+                offer.sdp.len()
+            );
             let desc = RTCSessionDescription::offer(offer.sdp)
                 .map_err(|e| CoreError::WebRtc(e.to_string()))?;
             pc.set_remote_description(desc)
@@ -1276,6 +1621,11 @@ async fn handle_signaling_message(
                 .await
                 .map_err(|e| CoreError::WebRtc(e.to_string()))?;
 
+            eprintln!(
+                "[klipdrop] created & sending sdp_answer to={} sdp_bytes={}",
+                msg.from,
+                answer.sdp.len()
+            );
             let guard = inner.lock().await;
             let reply = SignalingMessage::new(
                 guard.room_code.clone(),
@@ -1292,8 +1642,16 @@ async fn handle_signaling_message(
                 let guard = inner.lock().await;
                 guard.sessions.get(&msg.from).map(|s| s.pc.clone())
             };
-            let Some(pc) = pc else { return Ok(()); };
+            let Some(pc) = pc else {
+                eprintln!("[klipdrop] ignoring sdp_answer from={}: no active session", msg.from);
+                return Ok(());
+            };
 
+            eprintln!(
+                "[klipdrop] received sdp_answer from={} sdp_bytes={}",
+                msg.from,
+                answer.sdp.len()
+            );
             let desc = RTCSessionDescription::answer(answer.sdp)
                 .map_err(|e| CoreError::WebRtc(e.to_string()))?;
             pc.set_remote_description(desc)
@@ -1312,21 +1670,35 @@ async fn handle_signaling_message(
             let pc_and_init = {
                 let mut guard = inner.lock().await;
                 let Some(session) = guard.sessions.get_mut(&msg.from) else {
+                    eprintln!("[klipdrop] ignoring ice_candidate from={}: no active session", msg.from);
                     return Ok(());
                 };
                 let has_remote = session.pc.remote_description().await.is_some();
                 if has_remote {
                     Some((session.pc.clone(), init))
                 } else {
+                    eprintln!("[klipdrop] queued early remote ice_candidate from={}", msg.from);
                     session.pending_ice.push(init);
                     None
                 }
             };
             if let Some((pc, init)) = pc_and_init {
-                let _ = pc.add_ice_candidate(init).await;
+                if let Err(err) = pc.add_ice_candidate(init).await {
+                    eprintln!("[klipdrop] add_ice_candidate error from={}: {err}", msg.from);
+                }
             }
         }
         SignalingBody::Error(err) => {
+            eprintln!("[klipdrop] signaling error code={} message={}", err.code, err.message);
+            if err.code == "turn_denied" || err.code == "turn_rate_limited" {
+                let waiters = {
+                    let mut guard = inner.lock().await;
+                    std::mem::take(&mut guard.turn_waiters)
+                };
+                for tx in waiters {
+                    let _ = tx.send(());
+                }
+            }
             let events_tx = inner.lock().await.events_tx.clone();
             let _ = events_tx.send(CoreEvent::Notice(err.message));
         }
@@ -1405,6 +1777,22 @@ async fn ensure_peer_session(
             let _ = pc.close().await;
             return Ok(());
         }
+        let session_path = if is_local_lan {
+            ConnectionPath::Lan
+        } else {
+            ConnectionPath::P2p
+        };
+        let is_guest_peer = meta.guest_mode || (guard.host_guest_drop_enabled && !trusted);
+        let effective_trusted = if is_guest_peer { false } else { trusted };
+        let joined_event = CoreEvent::PeerJoined {
+            peer_id: peer_id.clone(),
+            device_name: meta.device_name.clone(),
+            os: meta.os,
+            public_key: meta.public_key.clone(),
+            path: session_path,
+            trusted: effective_trusted,
+            is_guest: is_guest_peer,
+        };
         guard.sessions.insert(
             peer_id.clone(),
             PeerSession {
@@ -1412,32 +1800,28 @@ async fn ensure_peer_session(
                 pc: pc.clone(),
                 control_channel: None,
                 data_channel: None,
-                path: if is_local_lan {
-                    ConnectionPath::Lan
-                } else {
-                    ConnectionPath::P2p
-                },
-                trusted,
+                path: session_path,
+                trusted: effective_trusted,
                 verified: false,
                 auth_kind: None,
                 connected_emitted: false,
-                is_guest_peer: false,
+                is_guest_peer,
                 is_local_lan,
                 pending_ice: Vec::new(),
                 last_pair_bytes: 0,
                 guest_batches: HashMap::new(),
             },
         );
-        if let Some(s) = guard.sessions.get_mut(&peer_id) {
-            s.is_guest_peer = s.meta.guest_mode;
-            if s.is_guest_peer {
-                s.trusted = false;
-            }
-        }
+        let _ = guard.events_tx.send(joined_event);
     }
 
     // Glare tie-breaker: lexicographically smaller device_id is Offerer.
-    if local_id < peer_id {
+    let is_offerer = local_id < peer_id;
+    eprintln!(
+        "[klipdrop] ensure_peer_session peer={peer_id} local={local_id} role={} is_local_lan={is_local_lan}",
+        if is_offerer { "OFFERER" } else { "ANSWERER" }
+    );
+    if is_offerer {
         let dc_init = RTCDataChannelInit {
             ordered: true,
             ..Default::default()
@@ -1450,6 +1834,7 @@ async fn ensure_peer_session(
             .create_data_channel("data", Some(dc_init))
             .await
             .map_err(|e| CoreError::WebRtc(e.to_string()))?;
+        eprintln!("[klipdrop] created DataChannels (control, data) for peer={peer_id}");
         spawn_datachannel_loop(peer_id.clone(), control, internal_tx.clone());
         spawn_datachannel_loop(peer_id.clone(), data, internal_tx);
 
@@ -1460,6 +1845,10 @@ async fn ensure_peer_session(
         pc.set_local_description(offer.clone())
             .await
             .map_err(|e| CoreError::WebRtc(e.to_string()))?;
+        eprintln!(
+            "[klipdrop] created & sending sdp_offer to={peer_id} sdp_bytes={}",
+            offer.sdp.len()
+        );
 
         let guard = inner.lock().await;
         let msg = SignalingMessage::new(
@@ -1516,6 +1905,7 @@ async fn handle_internal_event(
                 let identity = guard.identity.clone();
 
                 if let Some(session) = guard.sessions.get_mut(&peer_id) {
+                    eprintln!("[klipdrop] datachannel open peer={peer_id} label={label}");
                     if label == "control" {
                         session.control_channel = Some(dc.clone());
                         let nonce = generate_nonce();
@@ -1531,6 +1921,7 @@ async fn handle_internal_event(
                             trusted: session.trusted,
                         };
                         if let Ok(json) = encode_control_message(&hello) {
+                            eprintln!("[klipdrop] -> hello peer={peer_id}");
                             to_send.push(json);
                         }
                         if !local_guest_mode && (session.is_guest_peer || host_guest_drop) {
@@ -1558,10 +1949,12 @@ async fn handle_internal_event(
             }
         }
         InternalEvent::ControlFrame { peer_id, text } => {
-            let Ok(msg) = decode_control_message(&text) else {
-                return Ok(());
-            };
-            handle_control_message(inner, &peer_id, msg).await?;
+            match decode_control_message(&text) {
+                Ok(msg) => handle_control_message(inner, &peer_id, msg).await?,
+                Err(err) => {
+                    eprintln!("[klipdrop] <- control frame JSON parse error peer={peer_id}: {err} raw={text}");
+                }
+            }
         }
         InternalEvent::DataFrame { peer_id, bytes } => {
             let Ok((header, payload)) = decode_data_frame(&bytes) else {
@@ -1652,24 +2045,57 @@ async fn handle_control_message(
             &nonce,
             allow_fallback,
         ) else {
+            eprintln!(
+                "[klipdrop] hello REJECTED invalid signature from peer={peer_id} key_len={} allow_fallback={allow_fallback} local_fp={local_fp} remote_fp={remote_fp}",
+                public_key.len()
+            );
             tracing::warn!("rejected invalid hello signature from {peer_id}");
             return Ok(());
         };
 
-        let mut guard = inner.lock().await;
-        let in_store = guard.trusted_store.is_trusted(&public_key);
-        let events_tx = guard.events_tx.clone();
-        if let Some(session) = guard.sessions.get_mut(peer_id) {
-            session.verified = true;
-            session.auth_kind = Some(auth);
-            session.meta.device_name = device_name;
-            session.meta.os = os;
-            session.meta.public_key = public_key;
-            // Never auto-trust guests or HTTP-LAN fallback peers.
-            session.trusted =
-                !session.is_guest_peer && auth == HelloAuth::Ed25519 && in_store;
-            if let Some(ev) = maybe_build_connected_event(session) {
-                let _ = events_tx.send(ev);
+        let (ctrl_guest_notice, connected_ev) = {
+            let mut guard = inner.lock().await;
+            let in_store = guard.trusted_store.is_trusted(&public_key);
+            let host_guest_drop = guard.host_guest_drop_enabled;
+            let local_guest = guard.local_guest_mode;
+            let events_tx = guard.events_tx.clone();
+            let mut ctrl_guest_notice = None;
+            let mut connected_ev = None;
+            if let Some(session) = guard.sessions.get_mut(peer_id) {
+                session.verified = true;
+                session.auth_kind = Some(auth);
+                session.meta.device_name = device_name;
+                session.meta.os = os;
+                session.meta.public_key = public_key;
+                if host_guest_drop && !(auth == HelloAuth::Ed25519 && in_store) {
+                    session.is_guest_peer = true;
+                }
+                // Never auto-trust guests or HTTP-LAN fallback peers.
+                session.trusted =
+                    !session.is_guest_peer && auth == HelloAuth::Ed25519 && in_store;
+                eprintln!(
+                    "[klipdrop] hello VERIFIED peer={peer_id} name={} auth={auth:?} trusted={} guest={}",
+                    session.meta.device_name, session.trusted, session.is_guest_peer
+                );
+                if !local_guest && session.is_guest_peer {
+                    ctrl_guest_notice = session.control_channel.clone();
+                }
+                if let Some(ev) = maybe_build_connected_event(session) {
+                    let _ = events_tx.send(ev.clone());
+                    connected_ev = Some(ev);
+                }
+            }
+            (ctrl_guest_notice, connected_ev)
+        };
+        let _ = connected_ev;
+        if let Some(ctrl) = ctrl_guest_notice {
+            if let Ok(json) = encode_control_message(&ControlMessage::GuestDropMode {
+                enabled: true,
+                max_files: GUEST_MAX_FILES_PER_BATCH,
+                max_total_bytes: GUEST_MAX_TOTAL_BYTES,
+                clipboard_visible: false,
+            }) {
+                let _ = ctrl.send_text(&json).await;
             }
         }
         return Ok(());
@@ -1702,9 +2128,15 @@ async fn handle_control_message(
             ..
         } => {
             let mut guard = inner.lock().await;
+            if guard.local_guest_mode {
+                return Ok(());
+            }
             let Some(session) = guard.sessions.get(peer_id) else {
                 return Ok(());
             };
+            if session.is_guest_peer || !session.trusted {
+                return Ok(());
+            }
             let device_name = session.meta.device_name.clone();
             let path = session.path;
             let events_tx = guard.events_tx.clone();
@@ -1787,53 +2219,83 @@ async fn handle_control_message(
                             }],
                         )
                     } else {
-                        *entry = (next_files, next_bytes);
-                        guard.incoming.queue_pending_offer(
-                            crate::transfer::PendingOffer {
-                                from_peer_id: peer_id.to_owned(),
-                                device_name: device_name.clone(),
-                                is_guest: true,
-                                offer,
-                            },
-                        );
-                        let _ = events_tx.send(CoreEvent::FileOfferReceived {
-                            peer_id: peer_id.to_owned(),
-                            device_name,
-                            transfer_id,
-                            batch_id,
-                            rel_path,
-                            size,
-                            sha256,
-                            is_guest: true,
-                        });
-                        (ctrl_opt, Vec::new())
-                    }
-                } else if !trusted && require_untrusted_approval {
-                    guard.incoming.queue_pending_offer(
-                        crate::transfer::PendingOffer {
-                            from_peer_id: peer_id.to_owned(),
-                            device_name: device_name.clone(),
-                            is_guest: false,
+                        match guard.incoming.gate_incoming_offer(
+                            peer_id,
+                            &device_name,
+                            false,
+                            true,
+                            require_untrusted_approval,
                             offer,
-                        },
-                    );
-                    let _ = events_tx.send(CoreEvent::FileOfferReceived {
-                        peer_id: peer_id.to_owned(),
-                        device_name,
-                        transfer_id,
-                        batch_id,
-                        rel_path,
-                        size,
-                        sha256,
-                        is_guest: false,
-                    });
-                    (ctrl_opt, Vec::new())
+                        ) {
+                            OfferGateResult::RejectInvalidPath => (
+                                ctrl_opt,
+                                vec![ControlMessage::FileAck {
+                                    transfer_id,
+                                    status: FileAckStatus::Error,
+                                    bytes_received: 0,
+                                    sha256: String::new(),
+                                    error: Some("invalid_path".to_owned()),
+                                }],
+                            ),
+                            OfferGateResult::QueuePending { clean_rel } => {
+                                if let Some(s) = guard.sessions.get_mut(peer_id) {
+                                    s.guest_batches.insert(batch_id.clone(), (next_files, next_bytes));
+                                }
+                                let _ = events_tx.send(CoreEvent::FileOfferReceived {
+                                    peer_id: peer_id.to_owned(),
+                                    device_name,
+                                    transfer_id,
+                                    batch_id,
+                                    rel_path: clean_rel,
+                                    size,
+                                    sha256,
+                                    is_guest: true,
+                                });
+                                (ctrl_opt, Vec::new())
+                            }
+                            OfferGateResult::AutoAccept { .. } => unreachable!(),
+                        }
+                    }
                 } else {
-                    let msgs = guard
-                        .incoming
-                        .handle_file_offer(peer_id, false, offer, None)
-                        .await?;
-                    (ctrl_opt, msgs)
+                    match guard.incoming.gate_incoming_offer(
+                        peer_id,
+                        &device_name,
+                        trusted,
+                        false,
+                        require_untrusted_approval,
+                        offer.clone(),
+                    ) {
+                        OfferGateResult::RejectInvalidPath => (
+                            ctrl_opt,
+                            vec![ControlMessage::FileAck {
+                                transfer_id,
+                                status: FileAckStatus::Error,
+                                bytes_received: 0,
+                                sha256: String::new(),
+                                error: Some("invalid_path".to_owned()),
+                            }],
+                        ),
+                        OfferGateResult::QueuePending { clean_rel } => {
+                            let _ = events_tx.send(CoreEvent::FileOfferReceived {
+                                peer_id: peer_id.to_owned(),
+                                device_name,
+                                transfer_id,
+                                batch_id,
+                                rel_path: clean_rel,
+                                size,
+                                sha256,
+                                is_guest: false,
+                            });
+                            (ctrl_opt, Vec::new())
+                        }
+                        OfferGateResult::AutoAccept { .. } => {
+                            let msgs = guard
+                                .incoming
+                                .handle_file_offer(peer_id, false, offer, None)
+                                .await?;
+                            (ctrl_opt, msgs)
+                        }
+                    }
                 }
             };
 

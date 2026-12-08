@@ -174,22 +174,58 @@ export function parseControlMessage(raw: string): ControlMessage {
   }
 }
 
+function isWindowsReservedName(lowerSeg: string): boolean {
+  const stem = lowerSeg.split(".")[0] ?? "";
+  if (stem === "con" || stem === "prn" || stem === "aux" || stem === "nul") {
+    return true;
+  }
+  return /^(com|lpt)[1-9]$/.test(stem);
+}
+
+const utf8Encoder = new TextEncoder();
+
 /**
- * Guards against path traversal per PROTOCOL.md §3 rule 1.
- * Returns normalized slash-delimited relative path or null if unsafe.
+ * Guards against path traversal, bidi spoofing, control chars, and reserved names.
+ * Returns NFC-normalized slash-delimited relative path or null if unsafe.
  */
 export function sanitizeRelPath(relPath: string): string | null {
-  if (!relPath || relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0")) {
+  const norm = relPath.normalize("NFC");
+  if (!norm || utf8Encoder.encode(norm).byteLength > 1024 || norm.startsWith("/")) {
     return null;
   }
-  // Reject Windows drive prefixes such as "C:" or "D:foo"
-  if (/^[A-Za-z]:/.test(relPath)) {
-    return null;
-  }
-  const segments = relPath.split("/");
-  if (segments.length === 0) return null;
+  const segments = norm.split("/");
+  if (segments.length === 0 || segments.length > 16) return null;
+
   for (const seg of segments) {
-    if (!seg || seg === "." || seg === "..") {
+    if (!seg || seg === "." || seg === ".." || utf8Encoder.encode(seg).byteLength > 255) {
+      return null;
+    }
+    if (seg.endsWith(" ") || seg.endsWith(".")) {
+      return null;
+    }
+    for (let i = 0; i < seg.length; i++) {
+      const code = seg.charCodeAt(i);
+      const ch = seg[i]!;
+      if (
+        code < 0x20 ||
+        code === 0x7f ||
+        (code >= 0x80 && code <= 0x9f) ||
+        '\\:*?"<>|'.includes(ch) ||
+        (code >= 0x200b && code <= 0x200f) ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069) ||
+        code === 0x061c ||
+        code === 0xfeff
+      ) {
+        return null;
+      }
+    }
+    const lower = seg.toLowerCase();
+    if (
+      isWindowsReservedName(lower) ||
+      lower.endsWith(".klipdrop.part") ||
+      lower.endsWith(".klipdrop.meta")
+    ) {
       return null;
     }
   }

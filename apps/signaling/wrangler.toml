@@ -5,13 +5,28 @@ upload_source_maps = true
 
 [vars]
 RELAY_DAILY_LIMIT_MB = "1024"
+TURN_DISABLED = "false"
+ALLOW_DEV_ORIGINS = "false"
 # Set in deployment or .dev.vars for custom web origin:
 # VITE_APP_URL = "https://klipdrop.example.com"
+# Set secrets via `wrangler secret put`:
+# CF_TURN_TOKEN_ID, CF_TURN_API_TOKEN, CF_ACCOUNT_ID, CF_ANALYTICS_TOKEN
+
+[triggers]
+crons = ["*/5 * * * *"]
 
 [[durable_objects.bindings]]
 name = "ROOM_BROKER"
 class_name = "RoomBroker"
 
+[[durable_objects.bindings]]
+name = "TURN_BUDGET"
+class_name = "TurnBudget"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RoomBroker"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["TurnBudget"]

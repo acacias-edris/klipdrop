@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use klipdrop_core::protocol::{FileAckStatus, RELAY_DAILY_LIMIT_MB};
@@ -6,7 +8,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast;
 
-use crate::state::{DesktopPeer, DesktopState, DesktopUiEvent};
+use crate::state::{
+    DesktopPeer, DesktopState, DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL,
+};
 
 pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreEvent>) {
     tauri::async_runtime::spawn(async move {
@@ -20,6 +24,21 @@ pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreE
     });
 }
 
+async fn upsert_desktop_peer(
+    app: &AppHandle,
+    state: &DesktopState,
+    peer: DesktopPeer,
+    connected: bool,
+) {
+    state.runtime.write().await.peers.insert(peer.id.clone(), peer.clone());
+    let ev = if connected {
+        DesktopUiEvent::PeerConnected { peer }
+    } else {
+        DesktopUiEvent::PeerJoined { peer }
+    };
+    let _ = app.emit("klipdrop://event", ev);
+}
+
 async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
     let Some(state) = app.try_state::<DesktopState>() else {
         return;
@@ -31,6 +50,31 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
             let _ = app.emit("klipdrop://event", DesktopUiEvent::RoomReady { room_code });
         }
         CoreEvent::PeerDiscoveredLan(_) => {}
+        CoreEvent::PeerJoined {
+            peer_id,
+            device_name,
+            os,
+            public_key,
+            path,
+            trusted,
+            is_guest,
+        } => {
+            upsert_desktop_peer(
+                app,
+                &state,
+                DesktopPeer {
+                    id: peer_id,
+                    name: device_name,
+                    os,
+                    public_key,
+                    path,
+                    trusted,
+                    is_guest,
+                },
+                false,
+            )
+            .await;
+        }
         CoreEvent::PeerConnected {
             peer_id,
             device_name,
@@ -40,17 +84,21 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
             trusted,
             is_guest,
         } => {
-            let peer = DesktopPeer {
-                id: peer_id.clone(),
-                name: device_name,
-                os,
-                public_key,
-                path,
-                trusted,
-                is_guest,
-            };
-            state.runtime.write().await.peers.insert(peer_id, peer.clone());
-            let _ = app.emit("klipdrop://event", DesktopUiEvent::PeerConnected { peer });
+            upsert_desktop_peer(
+                app,
+                &state,
+                DesktopPeer {
+                    id: peer_id,
+                    name: device_name,
+                    os,
+                    public_key,
+                    path,
+                    trusted,
+                    is_guest,
+                },
+                true,
+            )
+            .await;
         }
         CoreEvent::PeerPathUpdated { peer_id, path } => {
             if let Some(peer) = state.runtime.write().await.peers.get_mut(&peer_id) {
@@ -103,19 +151,43 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
             let image_bytes_len = image_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
             let image_base64 = image_bytes.as_ref().map(|b| STANDARD.encode(b));
 
+            state.runtime.write().await.store_clipboard_item(
+                item_id.clone(),
+                StoredClipboardItem {
+                    kind,
+                    text: text.clone(),
+                    image_png: image_bytes,
+                    sensitive,
+                    created_at: Instant::now(),
+                },
+            );
+            if sensitive {
+                let app_cleanup = app.clone();
+                let id_cleanup = item_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(SENSITIVE_ITEM_TTL).await;
+                    if let Some(st) = app_cleanup.try_state::<DesktopState>() {
+                        let mut rt = st.runtime.write().await;
+                        rt.clipboard_items.remove(&id_cleanup);
+                        rt.prune_expired_sensitive(Instant::now());
+                    }
+                });
+            }
+
             let _ = app.emit(
                 "klipdrop://event",
                 DesktopUiEvent::ClipboardReceived {
                     item_id,
                     kind,
                     mime,
-                    text,
+                    text: if sensitive { None } else { text },
                     image_base64,
                     image_bytes_len,
                     peer_id,
                     device_name,
                     path,
                     sensitive,
+                    masked: sensitive,
                     created_at,
                     is_local: false,
                 },

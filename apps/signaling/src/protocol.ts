@@ -217,9 +217,36 @@ export function parseClientSignalingMessage(
     };
   }
 
+  if (type === "turn_request") {
+    let ttl: number | undefined;
+    if (payload !== undefined && payload !== null) {
+      if (!isPlainObject(payload)) {
+        return { ok: false, code: "invalid_turn_request", reason: "Invalid turn_request payload" };
+      }
+      if (payload.ttl !== undefined) {
+        if (typeof payload.ttl !== "number" || !Number.isFinite(payload.ttl) || payload.ttl <= 0) {
+          return { ok: false, code: "invalid_turn_request", reason: "Invalid turn_request ttl" };
+        }
+        ttl = payload.ttl;
+      }
+    }
+    return {
+      ok: true,
+      message: {
+        v: 1,
+        type: "turn_request",
+        room: expectedRoom,
+        from: expectedPeerId,
+        to: null,
+        ts: timestamp,
+        payload: ttl !== undefined ? { ttl } : {},
+      },
+    };
+  }
+
   return {
     ok: false,
     code: "unsupported_type",
-    reason: "Only join_room, sdp_offer, sdp_answer, and ice_candidate are accepted",
+    reason: "Only join_room, sdp_offer, sdp_answer, ice_candidate, and turn_request are accepted",
   };
 }
