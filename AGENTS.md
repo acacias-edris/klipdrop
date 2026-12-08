@@ -9,7 +9,7 @@
 ## Hard Architectural Rules
 1. **No WebRTC inside Tauri WebView:** Linux WebKitGTK breaks `RTCPeerConnection`. All Desktop WebRTC, mDNS, file disk streaming, and clipboard watching MUST live in Rust (`crates/klipdrop-core`). Browser WebRTC lives strictly in `apps/web`.
 2. **Protocol Parity:** Both `apps/web` (TypeScript) and `crates/klipdrop-core` (Rust) MUST obey `packages/protocol/PROTOCOL.md` byte-for-byte.
-3. **Design System Lock:** NEVER invent ad-hoc hex colors, arbitrary shadows, or random font sizes. Read and obey `DESIGN_SYSTEM.md` and `packages/ui/src/styles/tokens.css` exclusively.
+3. **Design System Lock:** NEVER invent ad-hoc hex colors, arbitrary shadows, or random font sizes. Read and obey `DESIGN_SYSTEM.md` and `packages/ui/src/styles/tokens.css` exclusively.When any installed UI skill conflicts with `DESIGN_SYSTEM.md`, `DESIGN_SYSTEM.md` wins.
 4. **Zero-Account & Privacy First:** Never add login screens, email discovery, or cloud file storage. Respect `writeSecret` / password-manager pause toggle on desktop clipboard sync.
 5. **Async Rust Only:** Never run blocking file/network I/O inside `#[tauri::command]` handlers.
 6. **File Hygiene:** Keep all files modular (<300 lines where sensible). Never commit `.env`, `.dev.vars`, or `qa-screenshots/`.

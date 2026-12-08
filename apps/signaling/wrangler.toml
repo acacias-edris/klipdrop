@@ -1,0 +1,17 @@
+name = "klipdrop-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+upload_source_maps = true
+
+[vars]
+RELAY_DAILY_LIMIT_MB = "1024"
+# Set in deployment or .dev.vars for custom web origin:
+# VITE_APP_URL = "https://klipdrop.example.com"
+
+[[durable_objects.bindings]]
+name = "ROOM_BROKER"
+class_name = "RoomBroker"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomBroker"]

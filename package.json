@@ -1,0 +1,14 @@
+{
+  "name": "klipdrop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @klipdrop/web dev",
+    "build": "pnpm --filter @klipdrop/web build",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

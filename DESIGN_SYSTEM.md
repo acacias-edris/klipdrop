@@ -20,6 +20,7 @@
 | `--text-secondary` | `#94A3B8` | `#4B5563` | Device metadata, timestamps, speeds |
 | `--text-muted` | `#64748B` | `#6B7280` | Hints, keyboard shortcut badges |
 | `--accent-primary` | `#3B82F6` | `#2563EB` | Primary CTA, pair button, progress fill |
+| `--text-on-accent` | `var(--bg-canvas)` | `var(--bg-surface)` | Primary CTA label on `--accent-primary` |
 | `--status-lan` | `#10B981` | `#059669` | LAN Direct badge & online dot |
 | `--status-p2p` | `#0EA5E9` | `#0284C7` | P2P Direct badge |
 | `--status-relay` | `#F59E0B` | `#D97706` | Encrypted TURN Relay badge & warning |

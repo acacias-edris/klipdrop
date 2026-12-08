@@ -1,0 +1,653 @@
+import {
+  ArrowLeftRight,
+  Clipboard,
+  FileUp,
+  Inbox,
+  Radar,
+  Send,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { Toaster, toast } from "sonner";
+import {
+  ClipboardCard,
+  DeviceCard,
+  PairDeviceModal,
+  TransferRow,
+} from "@klipdrop/ui";
+import type {
+  ClipboardItem,
+  ClipboardKind,
+  DuplicatePolicy,
+  PeerDevice,
+  TransferItem,
+} from "@klipdrop/ui";
+import { TargetDeviceSelect } from "./components/TargetDeviceSelect";
+import { TopStatusBar } from "./components/TopStatusBar";
+import { TransferDropzone } from "./components/TransferDropzone";
+import {
+  INITIAL_CLIPS,
+  INITIAL_DEVICES,
+  INITIAL_TRANSFERS,
+} from "./data/mockWorkspace";
+
+type MobileTab = "radar" | "scratchpad" | "transfers";
+
+function detectClipKind(value: string): ClipboardKind {
+  const trimmed = value.trim();
+  if (/^\d{4,8}$/.test(trimmed)) return "otp";
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return "url";
+  return "text";
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    target.isContentEditable
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [clipboardPaused, setClipboardPaused] = useState(false);
+  const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [guestDropEnabled, setGuestDropEnabled] = useState(false);
+
+  const [devices, setDevices] = useState<PeerDevice[]>(INITIAL_DEVICES);
+  const [clips, setClips] = useState<ClipboardItem[]>(INITIAL_CLIPS);
+  const [transfers, setTransfers] = useState<TransferItem[]>(INITIAL_TRANSFERS);
+
+  const [targetDeviceId, setTargetDeviceId] = useState("dev-pixel-9");
+  const [draftClip, setDraftClip] = useState("");
+  const [mobileTab, setMobileTab] = useState<MobileTab>("scratchpad");
+  const [windowDragging, setWindowDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute(
+        "content",
+        theme === "dark" ? "#0B0D10" : "#F6F7F9"
+      );
+    }
+  }, [theme]);
+
+  const remoteDevices = devices.filter((d) => !d.isThisDevice);
+  const targetDevice =
+    remoteDevices.find((d) => d.id === targetDeviceId) ?? remoteDevices[0];
+
+  const handleFilesSelected = useCallback(
+    (fileList: FileList) => {
+      if (!targetDevice) {
+        toast("Pair a device before sending files");
+        return;
+      }
+      const incoming: TransferItem[] = Array.from(fileList).map(
+        (file, idx) => ({
+          id: `tx-${Date.now()}-${idx}`,
+          filename: file.name,
+          sizeLabel: formatBytes(file.size),
+          speedMbpsLabel: "52.4 MB/s",
+          progressPercent: 12,
+          status: "active",
+          policy: "rename",
+          targetDevice: targetDevice.name,
+          direction: "send",
+        })
+      );
+
+      setTransfers((prev) => [...incoming, ...prev]);
+      toast(
+        `Queued ${incoming.length} file${incoming.length > 1 ? "s" : ""} for ${targetDevice.name}`
+      );
+    },
+    [targetDevice]
+  );
+
+  useEffect(() => {
+    const onDragEnter = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes("Files")) return;
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setWindowDragging(true);
+    };
+
+    const onDragOver = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes("Files")) return;
+      event.preventDefault();
+    };
+
+    const onDragLeave = () => {
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setWindowDragging(false);
+      }
+    };
+
+    const onDrop = (event: DragEvent) => {
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setWindowDragging(false);
+      if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+        handleFilesSelected(event.dataTransfer.files);
+      }
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [handleFilesSelected]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isEditableTarget(event.target)
+      ) {
+        return;
+      }
+
+      const key = event.key.toLowerCase();
+      if (key === "p") {
+        event.preventDefault();
+        setPairModalOpen((prev) => !prev);
+      } else if (key === "c" && !pairModalOpen && clips[0]) {
+        event.preventDefault();
+        const latest = clips[0];
+        void navigator.clipboard?.writeText(latest.content).catch(() => {});
+        toast(`Copied latest ${latest.kind.toUpperCase()} from ${latest.sourceDevice}`);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [clips, pairModalOpen]);
+
+  const handleToggleTrust = (deviceId: string) => {
+    setDevices((prev) =>
+      prev.map((d) => {
+        if (d.id !== deviceId) return d;
+        const nextTrusted = !d.trusted;
+        toast(
+          nextTrusted
+            ? `${d.name} marked Trusted`
+            : `${d.name} set to Ask before saving`
+        );
+        return { ...d, trusted: nextTrusted };
+      })
+    );
+  };
+
+  const handleSelectDevice = (device: PeerDevice) => {
+    setTargetDeviceId(device.id);
+  };
+
+  const handleSendToDevice = (device: PeerDevice) => {
+    setTargetDeviceId(device.id);
+    setMobileTab("transfers");
+    toast(`Target set to ${device.name}`);
+  };
+
+  const handlePushClip = (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = draftClip.trim();
+    if (!trimmed) return;
+    if (clipboardPaused) {
+      toast("Clipboard sync is paused");
+      return;
+    }
+
+    const nextClip: ClipboardItem = {
+      id: `clip-${Date.now()}`,
+      kind: detectClipKind(trimmed),
+      content: trimmed,
+      sourceDevice: "Mint-Laptop",
+      sourcePath: "lan",
+      relativeTime: "Just now",
+    };
+
+    setClips((prev) => [nextClip, ...prev]);
+    setDraftClip("");
+    toast("Pushed to live scratchpad");
+  };
+
+  const handleQuickPushMobile = async () => {
+    if (clipboardPaused) {
+      toast("Clipboard sync is paused");
+      return;
+    }
+
+    if (draftClip.trim()) {
+      const nextClip: ClipboardItem = {
+        id: `clip-${Date.now()}`,
+        kind: detectClipKind(draftClip),
+        content: draftClip.trim(),
+        sourceDevice: "Mint-Laptop",
+        sourcePath: "lan",
+        relativeTime: "Just now",
+      };
+      setClips((prev) => [nextClip, ...prev]);
+      setDraftClip("");
+      toast("Sent clipboard item");
+      return;
+    }
+
+    try {
+      const text = await navigator.clipboard?.readText();
+      if (text && text.trim()) {
+        const nextClip: ClipboardItem = {
+          id: `clip-${Date.now()}`,
+          kind: detectClipKind(text),
+          content: text.trim(),
+          sourceDevice: "Mint-Laptop",
+          sourcePath: "lan",
+          relativeTime: "Just now",
+        };
+        setClips((prev) => [nextClip, ...prev]);
+        toast("Sent clipboard contents");
+        return;
+      }
+    } catch {
+      // Browser may block readText without explicit paste permission.
+    }
+
+    toast("Enter or paste text to send");
+  };
+
+  const handleChangePolicy = (transferId: string, policy: DuplicatePolicy) => {
+    setTransfers((prev) =>
+      prev.map((tx) => (tx.id === transferId ? { ...tx, policy } : tx))
+    );
+  };
+
+  const handleCancelTransfer = (transferId: string) => {
+    const target = transfers.find((tx) => tx.id === transferId);
+    setTransfers((prev) => prev.filter((tx) => tx.id !== transferId));
+    if (target) {
+      toast(`Canceled ${target.filename}`);
+    }
+  };
+
+  const handleResendTransfer = (transferId: string) => {
+    setTransfers((prev) =>
+      prev.map((tx) =>
+        tx.id === transferId
+          ? {
+              ...tx,
+              status: "active",
+              progressPercent: 18,
+              speedMbpsLabel: "58.2 MB/s",
+              policy: "overwrite",
+            }
+          : tx
+      )
+    );
+    toast("Resending with Overwrite policy");
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <a
+        href="#main-workspace"
+        className="kd-focus-ring sr-only fixed top-2 left-2 z-50 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] focus:not-sr-only"
+      >
+        Skip to workspace
+      </a>
+
+      <TopStatusBar
+        thisDeviceName="Mint-Laptop"
+        clipboardPaused={clipboardPaused}
+        onToggleClipboardPaused={() => {
+          setClipboardPaused((prev) => {
+            const next = !prev;
+            toast(next ? "Clipboard sync paused" : "Clipboard sync resumed");
+            return next;
+          });
+        }}
+        theme={theme}
+        onToggleTheme={() =>
+          setTheme((prev) => (prev === "dark" ? "light" : "dark"))
+        }
+        onOpenPairModal={() => setPairModalOpen(true)}
+      />
+
+      <div className="flex flex-1 flex-col pb-[calc(124px_+_env(safe-area-inset-bottom))] md:pb-0 lg:grid lg:grid-cols-[260px_minmax(0,1fr)_minmax(360px,420px)]">
+        {/* Desktop (>=1024px) 260px Device Radar Sidebar & Mobile Radar Tab */}
+        <aside
+          aria-label="Device Radar"
+          className={`${
+            mobileTab === "radar" ? "flex" : "hidden"
+          } select-none flex-col border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 md:flex md:border-b lg:border-r lg:border-b-0`}
+        >
+          <div className="mb-2 flex h-8 items-center justify-between">
+            <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              Device Radar
+            </h2>
+            <span className="font-mono-data rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)]">
+              {devices.length}
+            </span>
+          </div>
+
+          {remoteDevices.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-center">
+              <Radar
+                className="h-5 w-5 text-[var(--text-secondary)]"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                No peers nearby
+              </p>
+              <p className="text-[12px] text-[var(--text-secondary)]">
+                Click Pair Device to connect over LAN or P2P.
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 sm:grid sm:grid-cols-2 sm:gap-3 lg:flex lg:flex-col">
+              {devices.map((device) => (
+                <DeviceCard
+                  key={device.id}
+                  device={device}
+                  selected={!device.isThisDevice && device.id === targetDevice?.id}
+                  onSelect={handleSelectDevice}
+                  onToggleTrust={handleToggleTrust}
+                  onSendFile={handleSendToDevice}
+                />
+              ))}
+            </div>
+          )}
+        </aside>
+
+        {/* Main Structural Split Panes: Live Scratchpad | File Transfers */}
+        <main
+          id="main-workspace"
+          className="contents"
+        >
+          {/* Live Scratchpad Pane */}
+          <section
+            aria-label="Live Scratchpad"
+            className={`${
+              mobileTab === "scratchpad" ? "flex" : "hidden"
+            } min-w-0 flex-col border-[var(--border-subtle)] p-4 md:flex md:border-b lg:border-r lg:border-b-0`}
+          >
+            <div className="mb-2 flex h-8 select-none items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  Live Scratchpad
+                </h2>
+                {clipboardPaused ? (
+                  <span
+                    className="rounded-full border border-[var(--border-subtle)] px-2 py-0.5 text-[12px] font-medium"
+                    style={{
+                      color: "var(--status-relay)",
+                      backgroundColor:
+                        "color-mix(in srgb, var(--status-relay) 12%, var(--bg-elevated))",
+                    }}
+                  >
+                    Paused
+                  </span>
+                ) : null}
+              </div>
+
+              <span className="hidden items-center gap-1.5 text-[12px] text-[var(--text-secondary)] lg:inline-flex">
+                <kbd className="inline-flex h-5 items-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 font-mono-data text-[12px] text-[var(--text-muted)]">
+                  C
+                </kbd>
+                <span>Copy latest</span>
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <form
+                onSubmit={handlePushClip}
+                className="hidden items-stretch gap-2 md:flex"
+              >
+                <label htmlFor="desktop-clip-input" className="sr-only">
+                  Push text, URL, or OTP to room devices
+                </label>
+                <input
+                  id="desktop-clip-input"
+                  name="clipText"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={draftClip}
+                  onChange={(event) => setDraftClip(event.target.value)}
+                  placeholder="Push text, URL, or OTP to room devices…"
+                  className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                />
+                <button
+                  type="submit"
+                  className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)]"
+                >
+                  <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Push</span>
+                </button>
+              </form>
+
+              {clips.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
+                  <Clipboard
+                    className="h-5 w-5 text-[var(--text-secondary)]"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                    Scratchpad is empty
+                  </p>
+                  <p className="text-[12px] text-[var(--text-secondary)]">
+                    Copy text on any paired device or push a snippet above.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {clips.map((clip) => (
+                    <ClipboardCard
+                      key={clip.id}
+                      item={clip}
+                      onCopy={(item) =>
+                        toast(`Copied ${item.kind.toUpperCase()} to clipboard`)
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* File Transfer Queue Pane */}
+          <section
+            aria-label="File Transfers"
+            className={`${
+              mobileTab === "transfers" ? "flex" : "hidden"
+            } min-w-0 flex-col p-4 md:flex`}
+          >
+            <div className="mb-2 flex h-8 select-none items-center justify-between gap-2">
+              <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                File Transfers
+              </h2>
+              <TargetDeviceSelect
+                devices={remoteDevices}
+                value={targetDevice?.id ?? ""}
+                onValueChange={setTargetDeviceId}
+              />
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <TransferDropzone
+                targetDeviceName={targetDevice?.name ?? "Pixel 9 Pro"}
+                disabled={!targetDevice}
+                onFilesSelected={handleFilesSelected}
+              />
+
+              {transfers.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
+                  <Inbox
+                    className="h-5 w-5 text-[var(--text-secondary)]"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                    No active transfers
+                  </p>
+                  <p className="text-[12px] text-[var(--text-secondary)]">
+                    Drop files anywhere in this window to start streaming.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {transfers.map((transfer) => (
+                    <TransferRow
+                      key={transfer.id}
+                      transfer={transfer}
+                      onChangePolicy={handleChangePolicy}
+                      onCancel={handleCancelTransfer}
+                      onResend={handleResendTransfer}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </main>
+      </div>
+
+      {/* Mobile (<768px): Sticky "Send Clipboard" quick-push bar */}
+      <div className="fixed inset-x-0 bottom-[calc(60px_+_env(safe-area-inset-bottom))] z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden">
+        <div className="flex items-center gap-2">
+          <label htmlFor="mobile-clip-input" className="sr-only">
+            Paste text or code to send
+          </label>
+          <input
+            id="mobile-clip-input"
+            name="mobileClipText"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={draftClip}
+            onChange={(event) => setDraftClip(event.target.value)}
+            placeholder="Paste text or code to send…"
+            className="kd-focus-ring h-11 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+          />
+          <button
+            type="button"
+            onClick={() => void handleQuickPushMobile()}
+            className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition"
+          >
+            <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            <span>Send Clipboard</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Mobile (<768px): Clean 60px bottom navigation with safe-area inset */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-30 box-content grid h-[60px] select-none grid-cols-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-[env(safe-area-inset-bottom)] md:hidden"
+      >
+        {(
+          [
+            { id: "radar", label: "Radar", Icon: Radar },
+            { id: "scratchpad", label: "Scratchpad", Icon: Clipboard },
+            { id: "transfers", label: "Transfers", Icon: ArrowLeftRight },
+          ] as const
+        ).map(({ id, label, Icon }) => {
+          const active = mobileTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setMobileTab(id)}
+              aria-current={active ? "page" : undefined}
+              className="kd-focus-ring flex min-h-[44px] cursor-pointer flex-col items-center justify-center gap-1 text-[12px] font-medium kd-transition"
+              style={{
+                color: active
+                  ? "var(--accent-primary)"
+                  : "var(--text-secondary)",
+              }}
+            >
+              <Icon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Full-Window Drag-Over Overlay */}
+      {windowDragging ? (
+        <div
+          aria-live="polite"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-canvas)]/85 p-6 select-none"
+        >
+          <div className="kd-dropzone-active flex w-full max-w-lg flex-col items-center gap-3 rounded-[12px] border-2 border-dashed bg-[var(--bg-surface)] p-10 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+              <FileUp
+                className="h-6 w-6 text-[var(--accent-primary)]"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+            </div>
+            <p className="text-[16px] font-semibold text-[var(--text-primary)]">
+              Drop files to send to {targetDevice?.name ?? "paired device"}
+            </p>
+            <p className="text-[12px] text-[var(--text-secondary)]">
+              Release to queue over direct encrypted transfer
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Floating Pair Device Modal */}
+      <PairDeviceModal
+        open={pairModalOpen}
+        pairingCode="KLP-742"
+        guestDropEnabled={guestDropEnabled}
+        onToggleGuestDrop={setGuestDropEnabled}
+        onClose={() => setPairModalOpen(false)}
+        onCopyCode={(code) => toast(`Copied code ${code}`)}
+        onCopyGuestLink={() => toast("Copied Guest Drop Link")}
+      />
+
+      {/* Sonner Toast Container */}
+      <Toaster
+        position="bottom-right"
+        mobileOffset={{ bottom: 132 }}
+        theme={theme}
+        toastOptions={{
+          style: {
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+            color: "var(--text-primary)",
+            boxShadow: "var(--shadow-floating)",
+            fontFamily: "var(--font-sans)",
+            fontSize: "12px",
+          },
+        }}
+      />
+    </div>
+  );
+}

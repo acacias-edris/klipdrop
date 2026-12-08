@@ -1,0 +1,96 @@
+import { Upload } from "lucide-react";
+import { useRef, useState } from "react";
+import type { ChangeEvent, DragEvent } from "react";
+
+export interface TransferDropzoneProps {
+  targetDeviceName: string;
+  disabled?: boolean;
+  onFilesSelected: (files: FileList) => void;
+}
+
+export function TransferDropzone({
+  targetDeviceName,
+  disabled = false,
+  onFilesSelected,
+}: TransferDropzoneProps) {
+  const [isDragging, setIsDragging] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDragOver = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    if (!disabled && !isDragging) {
+      setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    setIsDragging(false);
+    if (!disabled && event.dataTransfer.files.length > 0) {
+      onFilesSelected(event.dataTransfer.files);
+    }
+  };
+
+  const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    if (event.target.files && event.target.files.length > 0) {
+      onFilesSelected(event.target.files);
+      event.target.value = "";
+    }
+  };
+
+  return (
+    <div className="select-none">
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        disabled={disabled}
+        onChange={handleInputChange}
+        className="hidden"
+        aria-label="Select files to transfer"
+      />
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`kd-focus-ring flex w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed bg-[var(--bg-surface)] p-5 text-center kd-transition disabled:cursor-not-allowed disabled:opacity-50 ${
+          isDragging ? "kd-dropzone-active" : "hover:border-[var(--border-strong)]"
+        }`}
+        style={{
+          borderColor: isDragging
+            ? "var(--border-strong)"
+            : "var(--border-subtle)",
+          backgroundColor: isDragging
+            ? "color-mix(in srgb, var(--accent-primary) 8%, var(--bg-surface))"
+            : "var(--bg-surface)",
+        }}
+      >
+        <span className="flex h-9 w-9 items-center justify-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+          <Upload
+            className="h-4 w-4 text-[var(--accent-primary)]"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
+        </span>
+        <span>
+          <span className="block text-[14px] font-medium text-[var(--text-primary)]">
+            {disabled
+              ? "Pair a device to send files"
+              : `Drop files or folders to send to ${targetDeviceName}`}
+          </span>
+          <span className="block text-[12px] text-[var(--text-secondary)]">
+            Direct P2P stream · 64&nbsp;KiB chunks · SHA-256 deduplication
+          </span>
+        </span>
+      </button>
+    </div>
+  );
+}
