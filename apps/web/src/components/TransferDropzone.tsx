@@ -5,7 +5,7 @@ import type { ChangeEvent, DragEvent } from "react";
 export interface TransferDropzoneProps {
   targetDeviceName: string;
   disabled?: boolean;
-  onFilesSelected: (files: FileList) => void;
+  onFilesSelected: (files: File[]) => void;
 }
 
 export function TransferDropzone({
@@ -31,15 +31,18 @@ export function TransferDropzone({
   const handleDrop = (event: DragEvent<HTMLButtonElement>) => {
     event.preventDefault();
     setIsDragging(false);
-    if (!disabled && event.dataTransfer.files.length > 0) {
-      onFilesSelected(event.dataTransfer.files);
+    const files = Array.from(event.dataTransfer.files);
+    if (!disabled && files.length > 0) {
+      onFilesSelected(files);
     }
   };
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    if (event.target.files && event.target.files.length > 0) {
-      onFilesSelected(event.target.files);
-      event.target.value = "";
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    // Reset input value AFTER copying File[] so re-selecting the same file works cleanly
+    event.target.value = "";
+    if (files.length > 0) {
+      onFilesSelected(files);
     }
   };
 
@@ -49,7 +52,6 @@ export function TransferDropzone({
         ref={inputRef}
         type="file"
         multiple
-        disabled={disabled}
         onChange={handleInputChange}
         className="hidden"
         aria-label="Select files to transfer"

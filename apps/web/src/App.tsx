@@ -5,6 +5,7 @@ import {
   Inbox,
   Radar,
   Send,
+  ShieldAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -15,39 +16,14 @@ import {
   PairDeviceModal,
   TransferRow,
 } from "@klipdrop/ui";
-import type {
-  ClipboardItem,
-  ClipboardKind,
-  DuplicatePolicy,
-  PeerDevice,
-  TransferItem,
-} from "@klipdrop/ui";
+import type { PeerDevice } from "@klipdrop/ui";
+import { RelayPolicyBar } from "./components/RelayPolicyBar";
 import { TargetDeviceSelect } from "./components/TargetDeviceSelect";
 import { TopStatusBar } from "./components/TopStatusBar";
 import { TransferDropzone } from "./components/TransferDropzone";
-import {
-  INITIAL_CLIPS,
-  INITIAL_DEVICES,
-  INITIAL_TRANSFERS,
-} from "./data/mockWorkspace";
+import { useKlipDropEngine } from "./hooks/useKlipDropEngine";
 
 type MobileTab = "radar" | "scratchpad" | "transfers";
-
-function detectClipKind(value: string): ClipboardKind {
-  const trimmed = value.trim();
-  if (/^\d{4,8}$/.test(trimmed)) return "otp";
-  if (/^https?:\/\/\S+$/i.test(trimmed)) return "url";
-  return "text";
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
-}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -64,15 +40,45 @@ export default function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [clipboardPaused, setClipboardPaused] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
-  const [guestDropEnabled, setGuestDropEnabled] = useState(false);
 
-  const [devices, setDevices] = useState<PeerDevice[]>(INITIAL_DEVICES);
-  const [clips, setClips] = useState<ClipboardItem[]>(INITIAL_CLIPS);
-  const [transfers, setTransfers] = useState<TransferItem[]>(INITIAL_TRANSFERS);
+  const engine = useKlipDropEngine(clipboardPaused);
+  const {
+    demoMode,
+    guestModeActive,
+    pairingCode,
+    qrMatrix,
+    guestLinkUrl,
+    guestDropEnabled,
+    thisDeviceName,
+    devices,
+    clips,
+    transfers,
+    targetDeviceId,
+    setTargetDeviceId,
+    directOnlyLargeFiles,
+    relayRemainingMb,
+    relayCapMb,
+    saveDirName,
+    canPickDirectory,
+    pendingFilesCount,
+    hasRemoteHistory,
+    handleToggleGuestDrop,
+    handleJoinRoom,
+    handleToggleTrust,
+    handleFilesSelected: engineHandleFilesSelected,
+    pushTextClip,
+    pushPastedImage,
+    handleChangePolicy,
+    handleCancelTransfer,
+    handleResendTransfer,
+    handleToggleDirectOnly,
+    handlePickSaveDirectory,
+  } = engine;
 
-  const [targetDeviceId, setTargetDeviceId] = useState("dev-pixel-9");
   const [draftClip, setDraftClip] = useState("");
-  const [mobileTab, setMobileTab] = useState<MobileTab>("scratchpad");
+  const [mobileTab, setMobileTab] = useState<MobileTab>(
+    guestModeActive ? "transfers" : "scratchpad"
+  );
   const [windowDragging, setWindowDragging] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -92,32 +98,31 @@ export default function App() {
     remoteDevices.find((d) => d.id === targetDeviceId) ?? remoteDevices[0];
 
   const handleFilesSelected = useCallback(
-    (fileList: FileList) => {
-      if (!targetDevice) {
-        toast("Pair a device before sending files");
-        return;
-      }
-      const incoming: TransferItem[] = Array.from(fileList).map(
-        (file, idx) => ({
-          id: `tx-${Date.now()}-${idx}`,
-          filename: file.name,
-          sizeLabel: formatBytes(file.size),
-          speedMbpsLabel: "52.4 MB/s",
-          progressPercent: 12,
-          status: "active",
-          policy: "rename",
-          targetDevice: targetDevice.name,
-          direction: "send",
-        })
-      );
-
-      setTransfers((prev) => [...incoming, ...prev]);
-      toast(
-        `Queued ${incoming.length} file${incoming.length > 1 ? "s" : ""} for ${targetDevice.name}`
-      );
+    (fileList: File[] | FileList) => {
+      engineHandleFilesSelected(fileList, targetDevice);
     },
-    [targetDevice]
+    [engineHandleFilesSelected, targetDevice]
   );
+
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            event.preventDefault();
+            void pushPastedImage(file);
+            return;
+          }
+        }
+      }
+    };
+
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [pushPastedImage]);
 
   useEffect(() => {
     const onDragEnter = (event: DragEvent) => {
@@ -175,7 +180,7 @@ export default function App() {
       if (key === "p") {
         event.preventDefault();
         setPairModalOpen((prev) => !prev);
-      } else if (key === "c" && !pairModalOpen && clips[0]) {
+      } else if (key === "c" && !pairModalOpen && !guestModeActive && clips[0]) {
         event.preventDefault();
         const latest = clips[0];
         void navigator.clipboard?.writeText(latest.content).catch(() => {});
@@ -185,22 +190,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clips, pairModalOpen]);
-
-  const handleToggleTrust = (deviceId: string) => {
-    setDevices((prev) =>
-      prev.map((d) => {
-        if (d.id !== deviceId) return d;
-        const nextTrusted = !d.trusted;
-        toast(
-          nextTrusted
-            ? `${d.name} marked Trusted`
-            : `${d.name} set to Ask before saving`
-        );
-        return { ...d, trusted: nextTrusted };
-      })
-    );
-  };
+  }, [clips, guestModeActive, pairModalOpen]);
 
   const handleSelectDevice = (device: PeerDevice) => {
     setTargetDeviceId(device.id);
@@ -214,25 +204,10 @@ export default function App() {
 
   const handlePushClip = (event: FormEvent) => {
     event.preventDefault();
-    const trimmed = draftClip.trim();
-    if (!trimmed) return;
-    if (clipboardPaused) {
-      toast("Clipboard sync is paused");
-      return;
+    if (pushTextClip(draftClip)) {
+      setDraftClip("");
+      toast("Pushed to live scratchpad");
     }
-
-    const nextClip: ClipboardItem = {
-      id: `clip-${Date.now()}`,
-      kind: detectClipKind(trimmed),
-      content: trimmed,
-      sourceDevice: "Mint-Laptop",
-      sourcePath: "lan",
-      relativeTime: "Just now",
-    };
-
-    setClips((prev) => [nextClip, ...prev]);
-    setDraftClip("");
-    toast("Pushed to live scratchpad");
   };
 
   const handleQuickPushMobile = async () => {
@@ -242,33 +217,19 @@ export default function App() {
     }
 
     if (draftClip.trim()) {
-      const nextClip: ClipboardItem = {
-        id: `clip-${Date.now()}`,
-        kind: detectClipKind(draftClip),
-        content: draftClip.trim(),
-        sourceDevice: "Mint-Laptop",
-        sourcePath: "lan",
-        relativeTime: "Just now",
-      };
-      setClips((prev) => [nextClip, ...prev]);
-      setDraftClip("");
-      toast("Sent clipboard item");
+      if (pushTextClip(draftClip)) {
+        setDraftClip("");
+        toast("Sent clipboard item");
+      }
       return;
     }
 
     try {
       const text = await navigator.clipboard?.readText();
       if (text && text.trim()) {
-        const nextClip: ClipboardItem = {
-          id: `clip-${Date.now()}`,
-          kind: detectClipKind(text),
-          content: text.trim(),
-          sourceDevice: "Mint-Laptop",
-          sourcePath: "lan",
-          relativeTime: "Just now",
-        };
-        setClips((prev) => [nextClip, ...prev]);
-        toast("Sent clipboard contents");
+        if (pushTextClip(text)) {
+          toast("Sent clipboard contents");
+        }
         return;
       }
     } catch {
@@ -276,37 +237,6 @@ export default function App() {
     }
 
     toast("Enter or paste text to send");
-  };
-
-  const handleChangePolicy = (transferId: string, policy: DuplicatePolicy) => {
-    setTransfers((prev) =>
-      prev.map((tx) => (tx.id === transferId ? { ...tx, policy } : tx))
-    );
-  };
-
-  const handleCancelTransfer = (transferId: string) => {
-    const target = transfers.find((tx) => tx.id === transferId);
-    setTransfers((prev) => prev.filter((tx) => tx.id !== transferId));
-    if (target) {
-      toast(`Canceled ${target.filename}`);
-    }
-  };
-
-  const handleResendTransfer = (transferId: string) => {
-    setTransfers((prev) =>
-      prev.map((tx) =>
-        tx.id === transferId
-          ? {
-              ...tx,
-              status: "active",
-              progressPercent: 18,
-              speedMbpsLabel: "58.2 MB/s",
-              policy: "overwrite",
-            }
-          : tx
-      )
-    );
-    toast("Resending with Overwrite policy");
   };
 
   return (
@@ -319,7 +249,7 @@ export default function App() {
       </a>
 
       <TopStatusBar
-        thisDeviceName="Mint-Laptop"
+        thisDeviceName={thisDeviceName}
         clipboardPaused={clipboardPaused}
         onToggleClipboardPaused={() => {
           setClipboardPaused((prev) => {
@@ -352,41 +282,42 @@ export default function App() {
             </span>
           </div>
 
-          {remoteDevices.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-center">
-              <Radar
-                className="h-5 w-5 text-[var(--text-secondary)]"
-                strokeWidth={1.75}
-                aria-hidden="true"
+          <div className="flex flex-col gap-3 sm:grid sm:grid-cols-2 sm:gap-3 lg:flex lg:flex-col">
+            {devices.map((device) => (
+              <DeviceCard
+                key={device.id}
+                device={device}
+                selected={!device.isThisDevice && device.id === targetDevice?.id}
+                onSelect={handleSelectDevice}
+                onToggleTrust={handleToggleTrust}
+                onSendFile={handleSendToDevice}
               />
-              <p className="text-[14px] font-medium text-[var(--text-primary)]">
-                No peers nearby
-              </p>
-              <p className="text-[12px] text-[var(--text-secondary)]">
-                Click Pair Device to connect over LAN or P2P.
-              </p>
-            </div>
-          ) : (
-            <div className="flex flex-col gap-3 sm:grid sm:grid-cols-2 sm:gap-3 lg:flex lg:flex-col">
-              {devices.map((device) => (
-                <DeviceCard
-                  key={device.id}
-                  device={device}
-                  selected={!device.isThisDevice && device.id === targetDevice?.id}
-                  onSelect={handleSelectDevice}
-                  onToggleTrust={handleToggleTrust}
-                  onSendFile={handleSendToDevice}
+            ))}
+
+            {remoteDevices.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-center">
+                <Radar
+                  className="h-5 w-5 text-[var(--text-secondary)]"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
                 />
-              ))}
-            </div>
-          )}
+                <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                  Waiting for peers
+                </p>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Share code{" "}
+                  <span className="font-mono-data font-semibold text-[var(--text-primary)]">
+                    {pairingCode}
+                  </span>{" "}
+                  via Pair Device.
+                </p>
+              </div>
+            ) : null}
+          </div>
         </aside>
 
         {/* Main Structural Split Panes: Live Scratchpad | File Transfers */}
-        <main
-          id="main-workspace"
-          className="contents"
-        >
+        <main id="main-workspace" className="contents">
           {/* Live Scratchpad Pane */}
           <section
             aria-label="Live Scratchpad"
@@ -421,62 +352,78 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex flex-col gap-3">
-              <form
-                onSubmit={handlePushClip}
-                className="hidden items-stretch gap-2 md:flex"
-              >
-                <label htmlFor="desktop-clip-input" className="sr-only">
-                  Push text, URL, or OTP to room devices
-                </label>
-                <input
-                  id="desktop-clip-input"
-                  name="clipText"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftClip}
-                  onChange={(event) => setDraftClip(event.target.value)}
-                  placeholder="Push text, URL, or OTP to room devices…"
-                  className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            {guestModeActive ? (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
+                <ShieldAlert
+                  className="h-5 w-5 text-[var(--status-relay)]"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
                 />
-                <button
-                  type="submit"
-                  className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)]"
+                <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                  Guest Drop Mode Active
+                </p>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Host clipboard history is hidden. Use File Transfers to send files one-way.
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                <form
+                  onSubmit={handlePushClip}
+                  className="hidden items-stretch gap-2 md:flex"
                 >
-                  <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  <span>Push</span>
-                </button>
-              </form>
-
-              {clips.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
-                  <Clipboard
-                    className="h-5 w-5 text-[var(--text-secondary)]"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
+                  <label htmlFor="desktop-clip-input" className="sr-only">
+                    Push text, URL, or OTP to room devices
+                  </label>
+                  <input
+                    id="desktop-clip-input"
+                    name="clipText"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={draftClip}
+                    onChange={(event) => setDraftClip(event.target.value)}
+                    placeholder="Push text, URL, OTP, or Ctrl+V screenshot…"
+                    className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
-                  <p className="text-[14px] font-medium text-[var(--text-primary)]">
-                    Scratchpad is empty
-                  </p>
-                  <p className="text-[12px] text-[var(--text-secondary)]">
-                    Copy text on any paired device or push a snippet above.
-                  </p>
-                </div>
-              ) : (
-                <div className="flex flex-col gap-3">
-                  {clips.map((clip) => (
-                    <ClipboardCard
-                      key={clip.id}
-                      item={clip}
-                      onCopy={(item) =>
-                        toast(`Copied ${item.kind.toUpperCase()} to clipboard`)
-                      }
+                  <button
+                    type="submit"
+                    className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)]"
+                  >
+                    <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>Push</span>
+                  </button>
+                </form>
+
+                {clips.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
+                    <Clipboard
+                      className="h-5 w-5 text-[var(--text-secondary)]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
                     />
-                  ))}
-                </div>
-              )}
-            </div>
+                    <p className="text-[14px] font-medium text-[var(--text-primary)]">
+                      Scratchpad is empty
+                    </p>
+                    <p className="text-[12px] text-[var(--text-secondary)]">
+                      Copy text on any paired device, push above, or paste a screenshot.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {clips.map((clip) => (
+                      <ClipboardCard
+                        key={clip.id}
+                        item={clip}
+                        onCopy={(item) =>
+                          toast(`Copied ${item.kind.toUpperCase()} to clipboard`)
+                        }
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* File Transfer Queue Pane */}
@@ -499,10 +446,40 @@ export default function App() {
 
             <div className="flex flex-col gap-3">
               <TransferDropzone
-                targetDeviceName={targetDevice?.name ?? "Pixel 9 Pro"}
-                disabled={!targetDevice}
+                targetDeviceName={targetDevice?.name ?? "Paired Device"}
+                disabled={!targetDevice && !hasRemoteHistory}
                 onFilesSelected={handleFilesSelected}
               />
+
+              {pendingFilesCount > 0 ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-secondary)] select-none"
+                >
+                  <span
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: "var(--status-relay)" }}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Waiting for reconnect to send {pendingFilesCount} file
+                    {pendingFilesCount === 1 ? "" : "s"}...
+                  </span>
+                </div>
+              ) : null}
+
+              {!demoMode ? (
+                <RelayPolicyBar
+                  directOnlyLargeFiles={directOnlyLargeFiles}
+                  onToggleDirectOnly={handleToggleDirectOnly}
+                  relayRemainingMb={relayRemainingMb}
+                  relayCapMb={relayCapMb}
+                  saveDirName={saveDirName}
+                  canPickDirectory={canPickDirectory}
+                  onPickSaveDirectory={() => void handlePickSaveDirectory()}
+                />
+              ) : null}
 
               {transfers.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
@@ -537,32 +514,34 @@ export default function App() {
       </div>
 
       {/* Mobile (<768px): Sticky "Send Clipboard" quick-push bar */}
-      <div className="fixed inset-x-0 bottom-[calc(60px_+_env(safe-area-inset-bottom))] z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden">
-        <div className="flex items-center gap-2">
-          <label htmlFor="mobile-clip-input" className="sr-only">
-            Paste text or code to send
-          </label>
-          <input
-            id="mobile-clip-input"
-            name="mobileClipText"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={draftClip}
-            onChange={(event) => setDraftClip(event.target.value)}
-            placeholder="Paste text or code to send…"
-            className="kd-focus-ring h-11 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-          />
-          <button
-            type="button"
-            onClick={() => void handleQuickPushMobile()}
-            className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition"
-          >
-            <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            <span>Send Clipboard</span>
-          </button>
+      {!guestModeActive ? (
+        <div className="fixed inset-x-0 bottom-[calc(60px_+_env(safe-area-inset-bottom))] z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden">
+          <div className="flex items-center gap-2">
+            <label htmlFor="mobile-clip-input" className="sr-only">
+              Paste text or code to send
+            </label>
+            <input
+              id="mobile-clip-input"
+              name="mobileClipText"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={draftClip}
+              onChange={(event) => setDraftClip(event.target.value)}
+              placeholder="Paste text or code to send…"
+              className="kd-focus-ring h-11 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+            <button
+              type="button"
+              onClick={() => void handleQuickPushMobile()}
+              className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition"
+            >
+              <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>Send Clipboard</span>
+            </button>
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {/* Mobile (<768px): Clean 60px bottom navigation with safe-area inset */}
       <nav
@@ -624,9 +603,12 @@ export default function App() {
       {/* Floating Pair Device Modal */}
       <PairDeviceModal
         open={pairModalOpen}
-        pairingCode="KLP-742"
+        pairingCode={pairingCode}
+        qrMatrix={demoMode ? undefined : qrMatrix}
+        guestLinkUrl={demoMode ? undefined : guestLinkUrl}
         guestDropEnabled={guestDropEnabled}
-        onToggleGuestDrop={setGuestDropEnabled}
+        onToggleGuestDrop={handleToggleGuestDrop}
+        onJoinRoom={demoMode ? undefined : handleJoinRoom}
         onClose={() => setPairModalOpen(false)}
         onCopyCode={(code) => toast(`Copied code ${code}`)}
         onCopyGuestLink={() => toast("Copied Guest Drop Link")}

@@ -3,6 +3,7 @@
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
+      "@klipdrop/protocol": ["../../packages/protocol/src/index.ts"],
       "@klipdrop/ui": ["../../packages/ui/src/index.ts"],
       "@klipdrop/ui/*": ["../../packages/ui/src/*"]
     }

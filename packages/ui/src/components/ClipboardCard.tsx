@@ -56,7 +56,18 @@ export function ClipboardCard({ item, onCopy }: ClipboardCardProps) {
 
   const triggerCopy = async () => {
     try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      if (
+        item.kind === "image" &&
+        item.imagePreviewUrl &&
+        typeof navigator !== "undefined" &&
+        navigator.clipboard?.write &&
+        typeof window.ClipboardItem !== "undefined"
+      ) {
+        const res = await fetch(item.imagePreviewUrl);
+        const blob = await res.blob();
+        const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
+        await navigator.clipboard.write([new window.ClipboardItem({ [mime]: blob })]);
+      } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(item.content);
       }
     } catch {
@@ -184,7 +195,7 @@ export function ClipboardCard({ item, onCopy }: ClipboardCardProps) {
             onClick={(event) => event.stopPropagation()}
             className="kd-focus-ring inline-flex min-h-[32px] shrink-0 select-none items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
           >
-            <span>Open URL</span>
+            <span>Open Link</span>
             <ExternalLink className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
           </a>
         </div>

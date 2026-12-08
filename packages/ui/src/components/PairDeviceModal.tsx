@@ -1,6 +1,7 @@
 import * as Switch from "@radix-ui/react-switch";
-import { Check, Copy, Link2, ShieldAlert, X } from "lucide-react";
+import { ArrowRight, Check, Copy, Link2, ShieldAlert, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
 
 export interface PairDeviceModalProps {
   open: boolean;
@@ -10,6 +11,9 @@ export interface PairDeviceModalProps {
   onClose: () => void;
   onCopyCode?: (code: string) => void;
   onCopyGuestLink?: (url: string) => void;
+  qrMatrix?: readonly (readonly boolean[])[];
+  guestLinkUrl?: string;
+  onJoinRoom?: (roomCode: string) => void;
 }
 
 const QR_MATRIX: readonly string[] = [
@@ -43,9 +47,13 @@ export function PairDeviceModal({
   onClose,
   onCopyCode,
   onCopyGuestLink,
+  qrMatrix,
+  guestLinkUrl,
+  onJoinRoom,
 }: PairDeviceModalProps) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [joinInput, setJoinInput] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -63,7 +71,22 @@ export function PairDeviceModal({
   }
 
   const normalizedRoom = pairingCode.replace(/-/g, "");
-  const guestUrl = `https://klipdrop.app/?room=${normalizedRoom}&guest=1`;
+  const guestUrl =
+    guestLinkUrl ?? `https://klipdrop.app/?room=${normalizedRoom}&guest=1`;
+  const activeQrRows: readonly (readonly boolean[])[] = qrMatrix
+    ? qrMatrix
+    : QR_MATRIX.map((row) => row.split("").map((cell) => cell === "1"));
+  const qrSize = activeQrRows.length || 20;
+
+  const handleJoinSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const cleaned = joinInput.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (cleaned.length === 6 && onJoinRoom) {
+      onJoinRoom(cleaned);
+      setJoinInput("");
+      onClose();
+    }
+  };
 
   const copyText = async (value: string, kind: "code" | "link") => {
     try {
@@ -122,14 +145,14 @@ export function PairDeviceModal({
         <div className="mt-4 flex flex-col items-center gap-4">
           <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
             <svg
-              viewBox="0 0 20 20"
+              viewBox={`0 0 ${qrSize} ${qrSize}`}
               className="h-36 w-36 text-[var(--text-primary)]"
               role="img"
               aria-label={`QR pairing code ${pairingCode}`}
             >
-              {QR_MATRIX.map((row, y) =>
-                row.split("").map((cell, x) =>
-                  cell === "1" ? (
+              {activeQrRows.map((row, y) =>
+                row.map((cell, x) =>
+                  cell ? (
                     <rect
                       key={`${x}-${y}`}
                       x={x}
@@ -180,6 +203,36 @@ export function PairDeviceModal({
               </button>
             </div>
           </div>
+
+          {onJoinRoom ? (
+            <form
+              onSubmit={handleJoinSubmit}
+              className="flex w-full items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3"
+            >
+              <label htmlFor="join-room-code" className="sr-only">
+                Enter 6-character code to join another device
+              </label>
+              <input
+                id="join-room-code"
+                type="text"
+                maxLength={7}
+                autoComplete="off"
+                spellCheck={false}
+                value={joinInput}
+                onChange={(event) => setJoinInput(event.target.value.toUpperCase())}
+                placeholder="Enter code (e.g. KLP-742)"
+                className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 font-mono-data text-[13px] tracking-[0.12em] text-[var(--text-primary)] placeholder:tracking-normal placeholder:font-sans-ui placeholder:text-[var(--text-muted)] max-md:h-11"
+              />
+              <button
+                type="submit"
+                disabled={joinInput.replace(/[^A-Za-z0-9]/g, "").length !== 6}
+                className="kd-btn-primary kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] px-3 text-[12px] font-semibold kd-transition disabled:cursor-not-allowed disabled:opacity-50 max-md:h-11"
+              >
+                <span>Join</span>
+                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </form>
+          ) : null}
 
           <div className="flex w-full flex-col gap-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
             <div className="flex items-center justify-between gap-3">
