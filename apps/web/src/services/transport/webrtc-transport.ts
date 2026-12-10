@@ -206,7 +206,7 @@ export class WebRtcTransport implements TransportAdapter {
   }
 
   setDeviceTrusted(peerId: string, deviceName: string, trusted: boolean): void {
-    if (this.rtc?.isPeerGuest(peerId)) {
+    if (this.guestModeActive || this.rtc?.isPeerGuest(peerId)) {
       return;
     }
     const pubKey = this.rtc?.getPeerPublicKey(peerId);

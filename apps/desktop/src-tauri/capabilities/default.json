@@ -1,25 +1,31 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Minimum desktop capabilities for tray, clipboard-manager 2.5.x, fs save folder, and notification",
+  "identifier": "main-window",
+  "description": "Thin UI shell; clipboard/fs/network live in Rust",
   "windows": ["main"],
+  "platforms": ["linux", "macOS", "windows"],
   "permissions": [
     "core:default",
-    "core:tray:default",
-    "clipboard-manager:allow-read-text",
-    "clipboard-manager:allow-write-text",
-    "clipboard-manager:allow-write-secret",
-    "clipboard-manager:allow-read-image",
-    "clipboard-manager:allow-write-image",
-    "notification:default",
-    "fs:allow-exists",
-    "fs:allow-mkdir",
-    {
-      "identifier": "fs:scope",
-      "allow": [
-        { "path": "$DOWNLOAD/KlipDrop" },
-        { "path": "$DOWNLOAD/KlipDrop/**" }
-      ]
-    }
+    "notification:allow-is-permission-granted",
+    "notification:allow-request-permission",
+    "allow-get-desktop-bootstrap",
+    "allow-join-room",
+    "allow-send-clipboard-text",
+    "allow-send-clipboard-image",
+    "allow-copy-item",
+    "allow-reveal-sensitive-item",
+    "allow-offer-files",
+    "allow-respond-file-offer",
+    "allow-cancel-transfer",
+    "allow-set-duplicate-policy",
+    "allow-set-relay-policy",
+    "allow-set-host-guest-drop-enabled",
+    "allow-set-device-trusted",
+    "allow-set-clipboard-paused",
+    "allow-pick-download-folder",
+    "allow-pick-files",
+    "allow-open-save-folder",
+    "allow-open-file-in-folder",
+    "allow-open-external-url"
   ]
 }

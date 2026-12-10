@@ -12,6 +12,26 @@ export interface RelayPolicyBarProps {
   onOpenSaveFolder?: () => void;
 }
 
+function formatSaveFolderLabel(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/");
+  const tildePath = normalized
+    .replace(/^\/home\/[^/]+/, "~")
+    .replace(/^\/Users\/[^/]+/, "~")
+    .replace(/^[A-Za-z]:\/Users\/[^/]+/, "~");
+
+  if (tildePath.length <= 28) {
+    return tildePath;
+  }
+  const parts = tildePath.split("/").filter(Boolean);
+  if (parts.length <= 2) {
+    return `${tildePath.slice(0, 12)}…${tildePath.slice(-14)}`;
+  }
+  const first = tildePath.startsWith("~/") ? "~" : `/${parts[0] ?? ""}`;
+  const last = parts[parts.length - 1] ?? tildePath;
+  const candidate = `${first}/…/${last}`;
+  return candidate.length <= 32 ? candidate : `…/${last.slice(-24)}`;
+}
+
 export function RelayPolicyBar({
   directOnlyLargeFiles,
   onToggleDirectOnly,
@@ -67,12 +87,14 @@ export function RelayPolicyBar({
       </div>
 
       {canPickDirectory ? (
-        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
           <span
-            className="truncate text-[12px] text-[var(--text-secondary)]"
+            className="min-w-0 flex-1 truncate font-mono-data text-[12px] text-[var(--text-secondary)]"
             title={saveDirName ?? undefined}
           >
-            {saveDirName ? `Save folder: ${saveDirName}` : "Save mode: Browser download"}
+            {saveDirName
+              ? `Save folder: ${formatSaveFolderLabel(saveDirName)}`
+              : "Save mode: Browser download"}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             {onOpenSaveFolder && saveDirName ? (

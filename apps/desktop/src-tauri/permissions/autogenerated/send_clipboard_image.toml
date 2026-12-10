@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-clipboard-image"
+description = "Enables the send_clipboard_image command without any pre-configured scope."
+commands.allow = ["send_clipboard_image"]
+
+[[permission]]
+identifier = "deny-send-clipboard-image"
+description = "Denies the send_clipboard_image command without any pre-configured scope."
+commands.deny = ["send_clipboard_image"]

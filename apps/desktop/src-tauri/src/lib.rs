@@ -46,7 +46,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -147,7 +146,6 @@ pub fn run() {
             commands::set_host_guest_drop_enabled,
             commands::set_device_trusted,
             commands::set_clipboard_paused,
-            commands::set_download_dir,
             commands::pick_download_folder,
             commands::pick_files,
             commands::open_save_folder,

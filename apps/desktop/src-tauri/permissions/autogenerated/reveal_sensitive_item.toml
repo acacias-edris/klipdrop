@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reveal-sensitive-item"
+description = "Enables the reveal_sensitive_item command without any pre-configured scope."
+commands.allow = ["reveal_sensitive_item"]
+
+[[permission]]
+identifier = "deny-reveal-sensitive-item"
+description = "Denies the reveal_sensitive_item command without any pre-configured scope."
+commands.deny = ["reveal_sensitive_item"]

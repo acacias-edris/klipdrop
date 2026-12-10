@@ -161,6 +161,7 @@ impl PeerOs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnectionPath {
+    Local,
     Lan,
     P2p,
     Relay,
@@ -169,6 +170,7 @@ pub enum ConnectionPath {
 impl ConnectionPath {
     pub fn display_label(&self) -> &'static str {
         match self {
+            ConnectionPath::Local => "This device",
             ConnectionPath::Lan => "LAN Direct",
             ConnectionPath::P2p => "P2P Direct",
             ConnectionPath::Relay => "Encrypted Relay",

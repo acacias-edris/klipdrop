@@ -28,6 +28,7 @@ const KIND_LABELS: Record<ClipboardKind, string> = {
 };
 
 const PATH_COLOR_VARS: Record<ConnectionPath, string> = {
+  local: "var(--text-secondary)",
   lan: "var(--status-lan)",
   p2p: "var(--status-p2p)",
   relay: "var(--status-relay)",
@@ -68,11 +69,13 @@ export function ClipboardCard({
 }: ClipboardCardProps) {
   const [copied, setCopied] = useState(false);
   const [revealedText, setRevealedText] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const timerRef = useRef<number | null>(null);
   const isSensitive = Boolean(item.sensitive || item.masked);
 
   useEffect(() => {
     setRevealedText(null);
+    setExpanded(false);
   }, [item.id]);
 
   useEffect(() => {
@@ -158,6 +161,11 @@ export function ClipboardCard({
       item.content.includes("const ") ||
       item.content.includes("=>") ||
       item.content.includes(";"));
+  const lineCount = item.content.split("\n").length;
+  const isLongText =
+    item.kind === "text" &&
+    !isSensitive &&
+    (lineCount > 5 || item.content.length > 260);
 
   return (
     <article
@@ -206,7 +214,7 @@ export function ClipboardCard({
             </span>
           ) : (
             <div className="flex h-6 items-center gap-2">
-              <span className="text-[12px] text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <span className="inline-flex h-5 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
                 Copy
               </span>
               <span className="text-[12px] text-[var(--text-secondary)]">
@@ -314,24 +322,56 @@ export function ClipboardCard({
           </div>
         </div>
       ) : isCodeSnippet ? (
-        <pre
-          translate="no"
-          className="select-text rounded-[8px] border-0 bg-[var(--bg-elevated)] px-3 py-2.5 font-mono-data text-[14px] leading-relaxed text-[var(--text-primary)]"
-        >
-          {item.content.split("\n").map((line, index) => (
-            <span
-              key={index}
-              className="block whitespace-pre-wrap pl-[2ch] -indent-[2ch] [overflow-wrap:anywhere]"
+        <div className="rounded-[8px] border-0 bg-[var(--bg-elevated)] px-3 py-2.5">
+          <pre
+            translate="no"
+            className={`select-text font-mono-data text-[14px] leading-relaxed text-[var(--text-primary)] ${
+              !expanded ? "line-clamp-5" : ""
+            }`}
+          >
+            {item.content.split("\n").map((line, index) => (
+              <span
+                key={index}
+                className="block whitespace-pre-wrap pl-[2ch] -indent-[2ch] [overflow-wrap:anywhere]"
+              >
+                {line}
+              </span>
+            ))}
+          </pre>
+          {isLongText ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                setExpanded((prev) => !prev);
+              }}
+              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
             >
-              {line}
-            </span>
-          ))}
-        </pre>
+              {expanded ? "Show less" : "Show more"}
+            </button>
+          ) : null}
+        </div>
       ) : (
         <div className="rounded-[8px] border-0 bg-[var(--bg-elevated)] px-3 py-2.5">
-          <p className="select-text break-words text-[14px] font-normal text-[var(--text-primary)]">
+          <p
+            className={`select-text break-words text-[14px] font-normal text-[var(--text-primary)] ${
+              !expanded ? "line-clamp-5" : ""
+            }`}
+          >
             {item.content}
           </p>
+          {isLongText ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                setExpanded((prev) => !prev);
+              }}
+              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
+            >
+              {expanded ? "Show less" : "Show more"}
+            </button>
+          ) : null}
         </div>
       )}
     </article>

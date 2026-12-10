@@ -168,6 +168,13 @@ function connectPeer(wsBase, room, peerId, resumeToken) {
     });
 
     ws.once("open", () => {
+      ws._receiver?.on("conclude", () => {
+  setTimeout(() => {
+    if (ws.readyState === WebSocket.CLOSING) {
+      ws.terminate();
+    }
+  }, 50);
+});
       resolvePromise({
         ws,
         nextMessage(predicate, timeoutMs = 5_000) {

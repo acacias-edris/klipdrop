@@ -38,6 +38,7 @@ export interface PeerAttachment {
   joined: boolean;
   turnIssuedAt: number[];
   resumeTokenHash: string;
+  replaced?: boolean;
   connectedAt: number;
   msgWindowStart: number;
   msgCount: number;

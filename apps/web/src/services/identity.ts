@@ -97,26 +97,38 @@ async function loadPersistedKeyPair(): Promise<CryptoKeyPair | null> {
     return await new Promise((resolve) => {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-      req.onsuccess = () => resolve((req.result as CryptoKeyPair | undefined) ?? null);
+      req.onsuccess = () => {
+        const res = req.result as CryptoKeyPair | undefined;
+        resolve(res?.privateKey && res?.publicKey ? res : null);
+      };
       req.onerror = () => resolve(null);
+      tx.oncomplete = () => db.close();
+      tx.onerror = () => db.close();
     });
   } catch {
     return null;
   }
 }
 
-async function savePersistedKeyPair(pair: CryptoKeyPair): Promise<void> {
-  if (typeof indexedDB === "undefined") return;
+async function savePersistedKeyPair(pair: CryptoKeyPair): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
   try {
     const db = await openIdentityDb();
-    await new Promise<void>((resolve) => {
+    return await new Promise<boolean>((resolve) => {
       const tx = db.transaction(IDB_STORE, "readwrite");
       tx.objectStore(IDB_STORE).put(pair, IDB_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
     });
   } catch {
     // Ignore IDB errors in private mode
+    return false;
   }
 }
 
@@ -168,7 +180,10 @@ export async function getOrCreateIdentity(ephemeral: boolean): Promise<LocalIden
           ["sign", "verify"]
         )) as CryptoKeyPair;
         if (!ephemeral) {
-          await savePersistedKeyPair(keyPair);
+          const saved = await savePersistedKeyPair(keyPair);
+          if (!saved) {
+            throw new Error("Unable to persist Ed25519 identity in IndexedDB");
+          }
         }
       }
 

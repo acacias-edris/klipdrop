@@ -1,11 +1,15 @@
 import * as Switch from "@radix-ui/react-switch";
-import { ArrowRight, Check, Copy, Link2, ShieldAlert, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowRight, Check, Copy, Eye, EyeOff, Link2, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 export interface PairDeviceModalProps {
   open: boolean;
   pairingCode: string;
+  pairingExpiresAt?: number;
+  remotePeerCount?: number;
+  onRotateCode?: () => void;
+  onNewRoom?: () => void;
   guestDropEnabled: boolean;
   onToggleGuestDrop: (enabled: boolean) => void;
   onClose: () => void;
@@ -42,6 +46,9 @@ const QR_MATRIX: readonly string[] = [
 export function PairDeviceModal({
   open,
   pairingCode,
+  remotePeerCount = 0,
+  onRotateCode,
+  onNewRoom,
   guestDropEnabled,
   onToggleGuestDrop,
   onClose,
@@ -54,6 +61,22 @@ export function PairDeviceModal({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [joinInput, setJoinInput] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  const prevRemoteCountRef = useRef(remotePeerCount);
+  const handleNewRoom = onNewRoom ?? onRotateCode;
+
+  useEffect(() => {
+    if (!open) {
+      setRevealed(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (remotePeerCount > prevRemoteCountRef.current) {
+      setRevealed(false);
+    }
+    prevRemoteCountRef.current = remotePeerCount;
+  }, [remotePeerCount]);
 
   useEffect(() => {
     if (!open) return;
@@ -143,66 +166,121 @@ export function PairDeviceModal({
         </div>
 
         <div className="mt-4 flex flex-col items-center gap-4">
-          <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
-            <svg
-              viewBox={`0 0 ${qrSize} ${qrSize}`}
-              className="h-36 w-36 text-[var(--text-primary)]"
-              role="img"
-              aria-label={`QR pairing code ${pairingCode}`}
-            >
-              {activeQrRows.map((row, y) =>
-                row.map((cell, x) =>
-                  cell ? (
-                    <rect
-                      key={`${x}-${y}`}
-                      x={x}
-                      y={y}
-                      width={0.92}
-                      height={0.92}
-                      rx={0.12}
-                      fill="currentColor"
-                    />
-                  ) : null
-                )
-              )}
-            </svg>
-          </div>
+          {revealed ? (
+            <>
+              <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
+                <svg
+                  viewBox={`0 0 ${qrSize} ${qrSize}`}
+                  className="h-36 w-36 text-[var(--text-primary)]"
+                  role="img"
+                  aria-label={`QR pairing code ${pairingCode}`}
+                >
+                  {activeQrRows.map((row, y) =>
+                    row.map((cell, x) =>
+                      cell ? (
+                        <rect
+                          key={`${x}-${y}`}
+                          x={x}
+                          y={y}
+                          width={0.92}
+                          height={0.92}
+                          rx={0.12}
+                          fill="currentColor"
+                        />
+                      ) : null
+                    )
+                  )}
+                </svg>
+              </div>
 
-          <div className="flex w-full flex-col items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3">
-            <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-              Pairing Code
-            </span>
-            <div className="flex items-center gap-3">
-              <span
-                translate="no"
-                className="select-text font-mono-data text-[28px] font-bold tracking-[0.25em] text-[var(--text-primary)]"
-              >
-                {pairingCode}
-              </span>
-              <button
-                type="button"
-                onClick={() => void copyText(pairingCode, "code")}
-                className="kd-focus-ring inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
-              >
-                {copiedCode ? (
-                  <>
-                    <Check
-                      className="h-3.5 w-3.5"
-                      strokeWidth={1.75}
-                      style={{ color: "var(--status-lan)" }}
-                      aria-hidden="true"
-                    />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
+              <div className="flex w-full flex-col items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3">
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Pairing Code
+                  </span>
+                  <span className="font-mono-data tabular-nums text-[12px] text-[var(--text-secondary)]">
+                    Active session
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <span
+                    translate="no"
+                    className="select-text font-mono-data text-[28px] font-bold tracking-[0.25em] text-[var(--text-primary)]"
+                  >
+                    {pairingCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(pairingCode, "code")}
+                    className="kd-focus-ring inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:min-h-[44px]"
+                  >
+                    {copiedCode ? (
+                      <>
+                        <Check
+                          className="h-3.5 w-3.5"
+                          strokeWidth={1.75}
+                          style={{ color: "var(--status-lan)" }}
+                          aria-hidden="true"
+                        />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                  {handleNewRoom ? (
+                    <button
+                      type="button"
+                      onClick={handleNewRoom}
+                      aria-label="New Room"
+                      className="kd-focus-ring inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] max-md:min-h-[44px]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <span>New Room</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => setRevealed(false)}
+                    aria-label="Hide pairing code"
+                    className="kd-focus-ring inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] max-md:min-h-[44px]"
+                  >
+                    <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>Hide</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="flex w-full flex-col items-center gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-5 text-center">
+              <p className="text-[12px] text-[var(--text-secondary)]">
+                Hidden to protect your session during screen sharing. Stays active across refreshes until you start a new room.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRevealed(true)}
+                  className="kd-btn-primary kd-focus-ring inline-flex min-h-[36px] cursor-pointer items-center gap-2 rounded-[8px] px-4 py-2 text-[12px] font-semibold kd-transition hover:opacity-90 max-md:min-h-[44px]"
+                >
+                  <Eye className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Reveal Pairing Code</span>
+                </button>
+                {handleNewRoom ? (
+                  <button
+                    type="button"
+                    onClick={handleNewRoom}
+                    className="kd-focus-ring inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] max-md:min-h-[44px]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>New Room</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
+          )}
 
           {onJoinRoom ? (
             <form

@@ -23,6 +23,26 @@ pub fn is_allowed_external_url(raw_url: &str) -> bool {
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
     }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://").or_else(|| {
+        trimmed
+            .get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("https://"))
+            .map(|_| &trimmed[8..])
+    }) {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://").or_else(|| {
+        trimmed
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("http://"))
+            .map(|_| &trimmed[7..])
+    }) {
+        r
+    } else {
+        return false;
+    };
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        return false;
+    }
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
@@ -103,7 +123,9 @@ pub async fn send_clipboard_text(
     if state.clipboard_sync.is_paused() {
         return Err("clipboard sync is paused".to_owned());
     }
-    if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+    let stored_id = item_id.filter(|s| !s.trim().is_empty());
+    if let Some(ref id) = stored_id {
+        let id = id.clone();
         state.runtime.write().await.store_clipboard_item(
             id.clone(),
             StoredClipboardItem {
@@ -126,7 +148,9 @@ pub async fn send_clipboard_text(
             });
         }
     }
-    state.clipboard_sync.suppress_text(&text);
+    state
+        .clipboard_sync
+        .suppress_text(stored_id.as_deref(), &text);
     state
         .cmd_tx
         .send(CoreCommand::SendClipboard {
@@ -156,6 +180,7 @@ pub async fn copy_item(
         .clipboard_sync
         .apply_remote_clip(
             &app,
+            Some(&item_id),
             item.kind,
             item.text.as_deref(),
             item.image_png.as_deref(),
@@ -189,9 +214,10 @@ pub async fn send_clipboard_image(
     let bytes = STANDARD
         .decode(image_base64.trim())
         .map_err(|e| format!("invalid base64 image payload: {e}"))?;
-    if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+    let stored_id = item_id.filter(|s| !s.trim().is_empty());
+    if let Some(ref id) = stored_id {
         state.runtime.write().await.store_clipboard_item(
-            id,
+            id.clone(),
             StoredClipboardItem {
                 kind: ClipboardKind::Image,
                 text: None,
@@ -201,7 +227,9 @@ pub async fn send_clipboard_image(
             },
         );
     }
-    state.clipboard_sync.suppress_image_png(&bytes);
+    state
+        .clipboard_sync
+        .suppress_image_png(stored_id.as_deref(), &bytes);
     state
         .cmd_tx
         .send(CoreCommand::SendClipboard {
@@ -374,21 +402,109 @@ pub async fn set_clipboard_paused(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn set_download_dir(
-    state: State<'_, DesktopState>,
-    app: AppHandle,
-    dir_path: String,
-) -> Result<String, String> {
-    let trimmed = dir_path.trim();
-    if trimmed.is_empty() {
-        return Err("download folder cannot be empty".to_owned());
+fn validate_safe_save_dir(canonical: &PathBuf) -> Result<(), String> {
+    if canonical.parent().is_none() {
+        return Err("Refusing filesystem root as save folder".to_owned());
     }
-    let pb = PathBuf::from(trimmed);
+
+    if let Some(home) = dirs::home_dir() {
+        let canonical_home = std::fs::canonicalize(&home).unwrap_or(home);
+        if canonical == &canonical_home {
+            return Err("Refusing home folder root as save folder; pick a subfolder".to_owned());
+        }
+        for sensitive_rel in [
+            ".config",
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            "Library",
+            ".local/share",
+        ] {
+            let blocked = canonical_home.join(sensitive_rel);
+            let canonical_blocked = std::fs::canonicalize(&blocked).unwrap_or(blocked);
+            if canonical == &canonical_blocked || canonical.starts_with(&canonical_blocked) {
+                return Err(format!(
+                    "Refusing sensitive user directory as save folder: {}",
+                    canonical.display()
+                ));
+            }
+        }
+    }
+
+    for sys_env_dir in [
+        dirs::config_dir(),
+        dirs::config_local_dir(),
+        dirs::executable_dir(),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("ProgramData").map(PathBuf::from),
+        std::env::var_os("SystemRoot").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let canonical_blocked = std::fs::canonicalize(&sys_env_dir).unwrap_or(sys_env_dir);
+        if canonical == &canonical_blocked || canonical.starts_with(&canonical_blocked) {
+            return Err(format!(
+                "Refusing configuration or system directory as save folder: {}",
+                canonical.display()
+            ));
+        }
+    }
+
+    let lower = canonical.to_string_lossy().replace('\\', "/").to_lowercase();
+    for forbidden_prefix in [
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/var",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/opt",
+        "/system",
+        "/library",
+        "/applications",
+    ] {
+        if lower == forbidden_prefix || lower.starts_with(&format!("{forbidden_prefix}/")) {
+            return Err(format!(
+                "Refusing system directory as save folder: {}",
+                canonical.display()
+            ));
+        }
+    }
+    if lower.contains("/start menu/programs/startup")
+        || lower.ends_with("/windows")
+        || lower.contains("/windows/")
+        || lower.contains("/program files")
+    {
+        return Err(format!(
+            "Refusing Windows system or Startup folder as save folder: {}",
+            canonical.display()
+        ));
+    }
+
+    Ok(())
+}
+
+async fn apply_download_dir(
+    state: &DesktopState,
+    app: &AppHandle,
+    pb: PathBuf,
+) -> Result<String, String> {
     tokio::fs::create_dir_all(&pb)
         .await
         .map_err(|e| format!("cannot create download folder: {e}"))?;
-    let canonical = tokio::fs::canonicalize(&pb).await.unwrap_or(pb);
+    let canonical = tokio::fs::canonicalize(&pb)
+        .await
+        .map_err(|e| format!("cannot resolve download folder: {e}"))?;
+
+    validate_safe_save_dir(&canonical)?;
 
     let settings = {
         let mut rt = state.runtime.write().await;
@@ -437,7 +553,7 @@ pub async fn pick_download_folder(
     let Some(path) = picked else {
         return Ok(None);
     };
-    let updated = set_download_dir(state, app, path.to_string_lossy().into_owned()).await?;
+    let updated = apply_download_dir(&state, &app, path).await?;
     Ok(Some(updated))
 }
 

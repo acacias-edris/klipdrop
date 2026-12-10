@@ -470,9 +470,16 @@ pub struct PendingOffer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferGateResult {
     RejectInvalidPath,
+    RejectLimit { error: &'static str },
     QueuePending { clean_rel: String },
     AutoAccept { clean_rel: String },
 }
+
+const MAX_ACTIVE_TRANSFERS_PER_PEER: usize = 8;
+const MAX_PENDING_OFFERS_PER_PEER: usize = 256;
+const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INLINE_IMAGES_PER_PEER: usize = 4;
 
 pub struct IncomingTransferManager {
     download_dir: PathBuf,
@@ -507,9 +514,20 @@ impl IncomingTransferManager {
         self.download_dir = dir;
     }
 
-    pub fn queue_pending_offer(&mut self, pending: PendingOffer) {
+    pub fn queue_pending_offer(&mut self, pending: PendingOffer) -> bool {
         let key = (pending.from_peer_id.clone(), pending.offer.transfer_id);
+        if !self.pending_offers.contains_key(&key) {
+            let peer_pending = self
+                .pending_offers
+                .keys()
+                .filter(|(peer_id, _)| peer_id == &pending.from_peer_id)
+                .count();
+            if peer_pending >= MAX_PENDING_OFFERS_PER_PEER {
+                return false;
+            }
+        }
         self.pending_offers.insert(key, pending);
+        true
     }
 
     pub fn take_pending_offer(&mut self, peer_id: &str, transfer_id: u32) -> Option<PendingOffer> {
@@ -536,12 +554,16 @@ impl IncomingTransferManager {
         if needs_manual {
             let mut sanitized_offer = offer;
             sanitized_offer.rel_path = clean_rel.clone();
-            self.queue_pending_offer(PendingOffer {
+            if !self.queue_pending_offer(PendingOffer {
                 from_peer_id: from_peer_id.to_owned(),
                 device_name: device_name.to_owned(),
                 is_guest,
                 offer: sanitized_offer,
-            });
+            }) {
+                return OfferGateResult::RejectLimit {
+                    error: "too_many_pending_offers",
+                };
+            }
             return OfferGateResult::QueuePending { clean_rel };
         }
 
@@ -566,6 +588,38 @@ impl IncomingTransferManager {
             }]);
         };
 
+        let key = (from_peer_id.to_owned(), offer.transfer_id);
+        let active_for_peer = self
+            .active_files
+            .keys()
+            .filter(|(p, _)| p == from_peer_id)
+            .count();
+        if !self.active_files.contains_key(&key) && active_for_peer >= MAX_ACTIVE_TRANSFERS_PER_PEER
+        {
+            return Ok(vec![ControlMessage::FileAck {
+                transfer_id: offer.transfer_id,
+                status: FileAckStatus::Error,
+                bytes_received: 0,
+                sha256: String::new(),
+                error: Some("too_many_active_transfers".to_owned()),
+            }]);
+        }
+
+        let pending_for_peer = self
+            .pending_offers
+            .keys()
+            .filter(|(p, _)| p == from_peer_id)
+            .count();
+        if pending_for_peer >= MAX_PENDING_OFFERS_PER_PEER {
+            return Ok(vec![ControlMessage::FileAck {
+                transfer_id: offer.transfer_id,
+                status: FileAckStatus::Error,
+                bytes_received: 0,
+                sha256: String::new(),
+                error: Some("too_many_pending_offers".to_owned()),
+            }]);
+        }
+
         let base_dir = if is_guest {
             self.download_dir
                 .join(format!("Guest-{}", utc_date_string()))
@@ -574,6 +628,18 @@ impl IncomingTransferManager {
         };
         fs::create_dir_all(&base_dir).await?;
         let canonical_base = fs::canonicalize(&base_dir).await?;
+
+        if let Some(available) = available_disk_space_async(&canonical_base).await {
+            if offer.size.saturating_add(MIN_FREE_DISK_HEADROOM_BYTES) > available {
+                return Ok(vec![ControlMessage::FileAck {
+                    transfer_id: offer.transfer_id,
+                    status: FileAckStatus::Error,
+                    bytes_received: 0,
+                    sha256: String::new(),
+                    error: Some("insufficient_disk_space".to_owned()),
+                }]);
+            }
+        }
 
         let Some(target_path) = resolve_safe_target_path(&canonical_base, &clean_rel).await? else {
             return Ok(vec![ControlMessage::FileAck {
@@ -817,6 +883,27 @@ impl IncomingTransferManager {
         }
         state.expected_chunk_index += 1;
 
+        // Enforce offer.size bound before appending payload bytes to disk.
+        if state.bytes_received.saturating_add(payload.len() as u64) > state.offer.size {
+            drop(state.file);
+            let _ = fs::remove_file(&state.part_path).await;
+            let _ = fs::remove_file(&state.meta_path).await;
+            self.emit_finished(
+                &state.from_peer_id,
+                state.offer.transfer_id,
+                &state.resolved_rel,
+                FileAckStatus::Error,
+                None,
+            );
+            return Ok(Some(ControlMessage::FileAck {
+                transfer_id: state.offer.transfer_id,
+                status: FileAckStatus::Error,
+                bytes_received: state.bytes_received,
+                sha256: String::new(),
+                error: Some("size_exceeded".to_owned()),
+            }));
+        }
+
         // 3. Write payload (if non-empty) and update SHA-256.
         if !payload.is_empty() {
             state.file.write_all(payload).await?;
@@ -853,6 +940,7 @@ impl IncomingTransferManager {
 
         if ok {
             fs::rename(&state.part_path, &state.final_path).await?;
+            crate::mark_downloaded_async(&state.final_path).await;
             let _ = fs::remove_file(&state.meta_path).await;
             self.emit_finished(
                 &state.from_peer_id,
@@ -899,9 +987,28 @@ impl IncomingTransferManager {
         sha256: String,
         sensitive: bool,
         created_at: u64,
-    ) {
+    ) -> bool {
+        let key = (from_peer_id.to_owned(), transfer_id);
+        if !self.incoming_images.contains_key(&key) {
+            let in_progress_for_peer = self
+                .incoming_images
+                .keys()
+                .filter(|(p, _)| p == from_peer_id)
+                .count();
+            if in_progress_for_peer >= MAX_INLINE_IMAGES_PER_PEER {
+                return false;
+            }
+        }
+        let total_buffered: usize = self
+            .incoming_images
+            .values()
+            .map(|state| state.chunks.len())
+            .sum();
+        if total_buffered >= MAX_INLINE_IMAGE_TOTAL_BYTES {
+            return false;
+        }
         self.incoming_images.insert(
-            (from_peer_id.to_owned(), transfer_id),
+            key,
             IncomingImageState {
                 from_peer_id: from_peer_id.to_owned(),
                 device_name: device_name.to_owned(),
@@ -915,29 +1022,41 @@ impl IncomingTransferManager {
                 hasher: Sha256::new(),
             },
         );
+        true
     }
 
-    fn handle_inline_image_frame(
+    pub fn handle_inline_image_frame(
         &mut self,
         from_peer_id: &str,
         header: DataChunkHeader,
         payload: &[u8],
-    ) {
+    ) -> bool {
         let key = (from_peer_id.to_owned(), header.transfer_id);
         let Some(mut img) = self.incoming_images.remove(&key) else {
-            return;
+            return false;
         };
         if !payload.is_empty() {
+            let other_bytes: usize = self
+                .incoming_images
+                .values()
+                .map(|state| state.chunks.len())
+                .sum();
+            let next_total = other_bytes
+                .saturating_add(img.chunks.len())
+                .saturating_add(payload.len());
+            if next_total > MAX_INLINE_IMAGE_TOTAL_BYTES {
+                return false;
+            }
             img.hasher.update(payload);
             img.chunks.extend_from_slice(payload);
         }
         if (header.flags & FLAG_EOF) == 0 {
             self.incoming_images.insert(key, img);
-            return;
+            return true;
         }
         let computed = hex::encode(img.hasher.finalize());
         if computed != img.sha256 {
-            return;
+            return false;
         }
         if let Some(tx) = &self.events_tx {
             let _ = tx.send(CoreEvent::ClipboardReceived {
@@ -954,6 +1073,7 @@ impl IncomingTransferManager {
                 created_at: img.created_at,
             });
         }
+        true
     }
 
     fn emit_finished(
@@ -1196,4 +1316,63 @@ fn make_rename_candidate(name: &str, index: u32) -> String {
         Some(dot) if dot > 0 => format!("{} ({}){}", &name[..dot], index, &name[dot..]),
         _ => format!("{name} ({index})"),
     }
+}
+
+async fn available_disk_space_async(path: &Path) -> Option<u64> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || available_disk_space_sync(&owned))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(unix)]
+fn available_disk_space_sync(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc == 0 {
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn available_disk_space_sync(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Some(free_bytes)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_disk_space_sync(_path: &Path) -> Option<u64> {
+    None
 }

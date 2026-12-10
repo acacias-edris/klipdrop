@@ -114,9 +114,9 @@ export function TopStatusBar({
         <button
           type="button"
           onClick={onOpenPairModal}
-          aria-label="Pair device"
+          aria-label="Pair Device"
           aria-keyshortcuts="P"
-          title="Pair device (P)"
+          title="Pair Device (P)"
           className="kd-btn-primary kd-focus-ring inline-flex size-11 shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] text-[12px] font-semibold kd-transition hover:opacity-90 sm:w-auto sm:px-3 md:h-9"
         >
           <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />

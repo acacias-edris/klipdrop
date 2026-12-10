@@ -56,6 +56,62 @@ pub trait ClipboardBackend: Send + Sync {
 pub trait StorageBackend: Send + Sync {
     fn default_download_dir(&self) -> PathBuf;
     fn data_dir(&self) -> PathBuf;
+    fn mark_downloaded(&self, path: &Path) {
+        mark_downloaded_platform(path);
+    }
+}
+
+/// Applies the OS downloaded-file safety marker (Mark-of-the-Web on Windows,
+/// quarantine extended attribute on macOS, no-op on Linux) after final rename.
+pub fn mark_downloaded_platform(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::io::Write;
+        let mut ads = OsString::from(path.as_os_str());
+        ads.push(":Zone.Identifier");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(ads)
+        {
+            let _ = f.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let value = format!("0081;{secs:x};KlipDrop;");
+            let attr_name = b"com.apple.quarantine\0";
+            unsafe {
+                let _ = libc::setxattr(
+                    c_path.as_ptr(),
+                    attr_name.as_ptr() as *const libc::c_char,
+                    value.as_ptr() as *const libc::c_void,
+                    value.len(),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
+    }
+}
+
+pub async fn mark_downloaded_async(path: &Path) {
+    let owned = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || mark_downloaded_platform(&owned)).await;
 }
 
 #[async_trait]

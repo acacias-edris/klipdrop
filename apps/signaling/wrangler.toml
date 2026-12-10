@@ -8,7 +8,7 @@ RELAY_DAILY_LIMIT_MB = "1024"
 TURN_DISABLED = "false"
 ALLOW_DEV_ORIGINS = "false"
 # Set in deployment or .dev.vars for custom web origin:
-# VITE_APP_URL = "https://klipdrop.example.com"
+VITE_APP_URL = "https://klipdrop-chanxui.pages.dev"
 # Set secrets via `wrangler secret put`:
 # CF_TURN_TOKEN_ID, CF_TURN_API_TOKEN, CF_ACCOUNT_ID, CF_ANALYTICS_TOKEN
 

@@ -412,7 +412,7 @@ export class TauriInvokeTransport implements TransportAdapter {
         id: id?.deviceId ?? "local-desktop",
         name: id?.deviceName ?? "Desktop",
         os: id?.os ?? "linux",
-        path: "lan",
+        path: "local",
         isThisDevice: true,
         trusted: true,
       },

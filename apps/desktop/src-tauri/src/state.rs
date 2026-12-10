@@ -316,6 +316,34 @@ pub async fn detect_hostname(os: PeerOs) -> String {
     }
 }
 
+pub struct TauriStorageBackend {
+    data_dir: PathBuf,
+    download_dir: PathBuf,
+}
+
+impl TauriStorageBackend {
+    pub fn new(data_dir: PathBuf, download_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            download_dir,
+        }
+    }
+}
+
+impl klipdrop_core::StorageBackend for TauriStorageBackend {
+    fn default_download_dir(&self) -> PathBuf {
+        self.download_dir.clone()
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+
+    fn mark_downloaded(&self, path: &Path) {
+        klipdrop_core::mark_downloaded_platform(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

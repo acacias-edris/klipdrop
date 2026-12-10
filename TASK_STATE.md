@@ -1,12 +1,23 @@
 # KlipDrop — Session Handoff State
 
-- **Current Phase:** Phase 5 Complete (`apps/desktop` + Transport Adapter) -> Ready for Milestone 2 (`android`) / QA
+- **Current Phase:** Phase 6A Complete — All P0 & P1 security hardening, protocol/rate-limit enforcement, and UI/UX polish items in `CURRENT_TASK.md` implemented and verified.
 - **Active Branch:** `main`
-- **Last Verified Commit:** `(fill after first commit)`
+- **Last Verified Commit:** `24d709482b1b0d66557d4b78deac39fc70b57793` (plus unstaged P1-4, P1-1, P1-2, P1-5, P1-6, and `test-signaling.mjs` updates ready to commit)
 - **Completed Milestones:**
   - [x] Phase 0A: `DOCS_REFERENCE.md` live docs collected
   - [x] Phase 0B: Monorepo structure, `.gitignore`, `.rooignore`, `.cargo/config.toml`, `AGENTS.md`, `DESIGN_SYSTEM.md`
-  - [x] Phase 4: `crates/klipdrop-core` Rust networking, identity, mDNS/LAN signaling, WebRTC DataChannels, streaming disk I/O + SHA-256 dedup/resume, and full integration test suite (`RUSTFLAGS="-D warnings" cargo test -p klipdrop-core`: 15/15 passing, zero OpenSSL)
-  - [x] Phase 5: `apps/desktop` Tauri v2 (2.13.x) shell wired to `klipdrop-core` via `TransportAdapter` (`WebRtcTransport` vs `TauriInvokeTransport`), TrayIcon + hide-to-tray lifecycle, 350ms background `clipboard_sync.rs` with echo suppression & `write_secret`, trusted auto-accept & smart folders (`open_file_in_folder` / `open_external_url`), minimum capabilities JSON, and zero blocking I/O in `#[tauri::command]` handlers.
-- **Open Issues / Blockers:** None
-- **Next Exact Step:** End-to-end Desktop <-> Web / Desktop <-> Desktop live verification or Milestone 2 (`pnpm tauri android init`).
+  - [x] Phase 4: `crates/klipdrop-core` Rust networking, identity, mDNS/LAN signaling, WebRTC DataChannels, streaming disk I/O + SHA-256 dedup/resume
+  - [x] Phase 5: `apps/desktop` Tauri v2 (2.13.x) shell wired to `klipdrop-core` via `TransportAdapter`, TrayIcon, background `clipboard_sync.rs`
+  - [x] Phase 6A (P0-1 through P0-5, P1-1 through P1-6):
+    - `P0-1` & `P1-3`: Removed unauthenticated TURN minting from `POST /api/turn-credentials`; implemented in-band `turn_request` / `turn_credentials` (`ttl: 600`), `TurnBudget` DO caps/analytics circuit breaker, Cloudflare credential revocation on disconnect, `welcome` + `resumeToken` (`409` on mismatch/missing), 10s unjoined socket alarm (`4008`), 120 msg / 10s per-socket rate limit (`4029`), and unified 32-char Crockford room alphabet.
+    - `P0-2`, `P1-4`, `P1-5`: Hardened `sanitize_rel_path`, `O_NOFOLLOW` + segment-by-segment directory creation, trusted dotfile/executable gating, chunk-by-chunk `offer.size` enforcement (`size_exceeded`), free disk headroom check (`offer.size + 1 GiB`), 8 active / 256 pending offer limits per peer, 16 MiB / 4-per-peer inline image caps, 40MP PNG decode limits, and OS `mark_downloaded` quarantine/Zone.Identifier markers.
+    - `P0-3`, `P0-4`, `P0-5`, `P1-1`, `P1-2`: Added native concealed/password-manager clipboard detection (`clipboard_concealed.rs`), masked sensitive cards + `copy_item` / `reveal_sensitive_item`, 45s auto-clear & `"Code from {app} copied"` OTP notification, host-enforced Guest Drop Mode isolation, hardened `open_external_url` (rejecting empty-authority URLs like `http:///no-host`) & `open_file_in_folder`, locked-down Tauri v2 `AppManifest` capabilities + mobile capability + removed `tauri-plugin-fs` + IPC-only prod `csp` with dedicated `devCsp` (`freezePrototype: false` due to React 19 `PureComponent` / `qrcode` strict-mode prototype-assignment incompatibility) + Linux `WEBKIT_DISABLE_DMABUF_RENDERER=1` black-screen guard, safe save-folder validation, and 32-entry / 10-min `EchoGuard` LRU with normalized hashing & clipboard read-back suppression.
+    - `P1-6`: Hidden pairing code behind reveal toggle with 10-min expiry countdown & rotation, neutral `ConnectionPath::Local` ("This device") + remote-only radar count (`0`), consistent 0-peer File Transfers & drag-drop disabling, WCAG AA `--text-muted` contrast, tilde + middle-truncated save folder label, desktop/mobile `Send` composer + mobile 0-peer hint + hover/touch `Copy` pill + 5-line clamping (`Show more`/`Show less`) + iOS `visualViewport`/safe-area support.
+- **Verification Gate Results (2026-12-10, Zero Errors / Zero Warnings):**
+  - `CARGO_TARGET_DIR=/tmp/klipdrop-cargo-target RUSTFLAGS="-D warnings" cargo test -p klipdrop-core`: Passed (`9/9` `protocol_parity`, `9/9` `transfer_disk`, `4/4` `webrtc_e2e`)
+  - `CARGO_TARGET_DIR=/tmp/klipdrop-cargo-target RUSTFLAGS="-D warnings" cargo test -p klipdrop-desktop`: Passed (`7/7` lib unit tests)
+  - `pnpm -r typecheck`: Passed (`0` TypeScript errors across all workspace projects)
+  - `pnpm --filter @klipdrop/web build`: Passed (`vite build` + PWA generation clean)
+  - `node apps/signaling/scripts/test-signaling.mjs`: Passed (all TURN, CORS, `resumeToken` 409, guest drop isolation, rate-limit `4029`, idle alarm `4008`, `TURN_DISABLED` checks)
+- **Open Issues / Blockers:** None (optional manual on-device OS/browser visual checks and P2 follow-ups remain in `CURRENT_TASK.md`).
+- **Next Exact Step:** Commit verified P0/P1 changes, run optional manual platform checks (KeePassXC/1Password/Bitwarden, iOS Safari safe-area keyboard check), or proceed to P2 follow-ups.

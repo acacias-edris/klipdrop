@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-offer-files"
+description = "Enables the offer_files command without any pre-configured scope."
+commands.allow = ["offer_files"]
+
+[[permission]]
+identifier = "deny-offer-files"
+description = "Denies the offer_files command without any pre-configured scope."
+commands.deny = ["offer_files"]

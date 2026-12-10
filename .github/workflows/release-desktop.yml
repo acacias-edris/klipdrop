@@ -1,0 +1,120 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles dmg
+          - platform: ubuntu-22.04
+            rust_targets: ""
+            args: --bundles appimage,deb
+          - platform: windows-latest
+            rust_targets: ""
+            args: --bundles msi,nsis
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js with pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Rust workspace dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install Linux desktop system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install workspace JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # -----------------------------------------------------------------------
+      # Windows Installer Hygiene & Future Code Signing Notes
+      # -----------------------------------------------------------------------
+      # 1. Clean Installer Policy (Zero AV False Positives):
+      #    KlipDrop builds standard Tauri v2 `.msi` (WiX) and NSIS `.exe`
+      #    installers with NO kernel drivers, NO service installations, NO
+      #    Windows Firewall (`netsh`) rule injections, and NO Defender/AV
+      #    exclusion hacks. All networking runs in user-space (`klipdrop-core`).
+      #
+      # 2. Future SignPath.io Integration (OSS Authenticode Signing):
+      #    - Option A (Recommended): Upload unsigned Windows artifacts from this
+      #      job (or pass `--no-sign`) and submit them in a follow-up signing
+      #      job via `signpath/github-action-submit-signing-request@v2` using
+      #      `SIGNPATH_API_TOKEN`, `SIGNPATH_ORGANIZATION_ID`, and
+      #      `SIGNPATH_PROJECT_SLUG`, then publish the signed `.msi`/`.exe`.
+      #    - Option B: Configure `bundle.windows.signCommand` in
+      #      `apps/desktop/src-tauri/tauri.conf.json` when using an HSM /
+      #      cloud signing CLI.
+      #
+      # 3. Future Microsoft Store Integration (MSIX):
+      #    - Add an MSIX packaging step (e.g., MakeAppx / `msix-packaging`
+      #      against the built release binary) with Store Publisher ID
+      #      (`CN=...`), and submit via the Microsoft Store Developer CLI /
+      #      Partner Center action (`STORE_TENANT_ID`, `STORE_CLIENT_ID`,
+      #      `STORE_CLIENT_SECRET`).
+      #
+      # 4. Future macOS Developer ID Signing & Notarization:
+      #    - Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+      #      `APPLE_SIGNING_IDENTITY`, and App Store Connect API credentials
+      #      (`APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`) to
+      #      the `env:` block below when ready to sign & notarize `.dmg`.
+      # -----------------------------------------------------------------------
+      - name: Build and upload KlipDrop Desktop installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: KlipDrop ${{ github.ref_name }}
+          releaseBody: See the assets below to download and install KlipDrop Desktop.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-clipboard-paused"
+description = "Enables the set_clipboard_paused command without any pre-configured scope."
+commands.allow = ["set_clipboard_paused"]
+
+[[permission]]
+identifier = "deny-set-clipboard-paused"
+description = "Denies the set_clipboard_paused command without any pre-configured scope."
+commands.deny = ["set_clipboard_paused"]

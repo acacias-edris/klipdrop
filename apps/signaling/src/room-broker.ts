@@ -74,9 +74,8 @@ function safeCloseSocket(ws: WebSocket, code: number, reason: string): void {
   const validCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
   try {
     ws.close(validCode, reason.slice(0, 123));
-    console.log(`[safeCloseSocket] closed code=${validCode} readyState=${ws.readyState}`);
-  } catch (err) {
-    console.error(`[safeCloseSocket] error:`, err);
+  } catch {
+    // Socket may already be closed
   }
 }
 
@@ -119,7 +118,8 @@ export class RoomBroker extends DurableObject<Env> {
     const room = url.searchParams.get("room");
     const peerId = url.searchParams.get("peerId");
     const guestQuery = url.searchParams.get("guest") === "1";
-    const providedResumeToken = url.searchParams.get("resumeToken");
+    const providedResumeToken =
+      url.searchParams.get("resumeToken") ?? url.searchParams.get("reconnectToken");
 
     if (!isValidRoomCode(room)) {
       return new Response("Invalid room code", { status: 400 });
@@ -147,13 +147,6 @@ export class RoomBroker extends DurableObject<Env> {
       }
       if (!authorized) {
         return new Response("Conflict: invalid resumeToken", { status: 409 });
-      }
-      for (const oldWs of existingSockets) {
-        const oldAtt = oldWs.deserializeAttachment() as PeerAttachment | null;
-        if (oldAtt) {
-          oldWs.serializeAttachment({ ...oldAtt, joined: false } satisfies PeerAttachment);
-        }
-        safeCloseSocket(oldWs, 1000, "Replaced by new connection");
       }
     }
 
@@ -194,12 +187,22 @@ export class RoomBroker extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server, [peerId]);
     server.serializeAttachment(initialAttachment);
 
+    for (const oldWs of existingSockets) {
+      const oldAtt = oldWs.deserializeAttachment() as PeerAttachment | null;
+      if (oldAtt) {
+        oldWs.serializeAttachment({
+          ...oldAtt,
+          joined: false,
+          replaced: true,
+        } satisfies PeerAttachment);
+      }
+      safeCloseSocket(oldWs, 1000, "Replaced by new connection");
+    }
+
     const currentAlarm = await this.ctx.storage.getAlarm();
     const targetAlarm = now + UNJOINED_ALARM_MS;
-    console.log(`[RoomBroker] fetch room=${room} peer=${peerId} currentAlarm=${currentAlarm} targetAlarm=${targetAlarm} now=${now}`);
     if (currentAlarm === null || currentAlarm > targetAlarm) {
       await this.ctx.storage.setAlarm(targetAlarm);
-      console.log(`[RoomBroker] setAlarm -> ${await this.ctx.storage.getAlarm()}`);
     }
 
     const welcomeMsg: SignalingEnvelope<
@@ -430,40 +433,40 @@ export class RoomBroker extends DurableObject<Env> {
     }
   }
 
-  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+  private async handleSocketTeardown(
+    ws: WebSocket,
+    code: number,
+    reason: string
+  ): Promise<void> {
     this.ensureSchema();
     const att = ws.deserializeAttachment() as PeerAttachment | null;
     if (att) {
       ws.serializeAttachment({ ...att, joined: false } satisfies PeerAttachment);
     }
-    safeCloseSocket(ws, code, reason || "Closed");
+    safeCloseSocket(ws, code, reason);
     if (att?.joined) {
       this.broadcastPeerLeft(att.room, att.peerId, ws);
     }
     if (att) {
-      await this.revokePeerTurnCredentials(att.peerId);
+      const hasReplacement =
+        att.replaced === true ||
+        this.ctx.getWebSockets(att.peerId).some((sock) => sock !== ws);
+      if (!hasReplacement) {
+        await this.revokePeerTurnCredentials(att.peerId);
+      }
     }
     await this.cleanupIfRoomEmpty(ws);
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    await this.handleSocketTeardown(ws, code, reason || "Closed");
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    this.ensureSchema();
-    const att = ws.deserializeAttachment() as PeerAttachment | null;
-    if (att) {
-      ws.serializeAttachment({ ...att, joined: false } satisfies PeerAttachment);
-    }
-    safeCloseSocket(ws, 1011, "WebSocket error");
-    if (att?.joined) {
-      this.broadcastPeerLeft(att.room, att.peerId, ws);
-    }
-    if (att) {
-      await this.revokePeerTurnCredentials(att.peerId);
-    }
-    await this.cleanupIfRoomEmpty(ws);
+    await this.handleSocketTeardown(ws, 1011, "WebSocket error");
   }
 
   async alarm(): Promise<void> {
-    console.log(`[RoomBroker] alarm() fired at ${Date.now()} sockets=${this.ctx.getWebSockets().length}`);
     this.ensureSchema();
     const now = Date.now();
     const closedSockets = new Set<WebSocket>();
@@ -471,14 +474,12 @@ export class RoomBroker extends DurableObject<Env> {
 
     for (const sock of this.ctx.getWebSockets()) {
       const att = sock.deserializeAttachment() as PeerAttachment | null;
-      console.log(`[RoomBroker] alarm sock att=`, JSON.stringify(att));
       if (!att) {
         safeCloseSocket(sock, 4008, "Join timeout");
         closedSockets.add(sock);
         continue;
       }
       if (!att.joined) {
-        console.log(`[RoomBroker] alarm unjoined age=${now - att.connectedAt}`);
         if (now - att.connectedAt >= UNJOINED_TIMEOUT_MS) {
           safeCloseSocket(sock, 4008, "Join timeout");
           closedSockets.add(sock);
@@ -493,10 +494,8 @@ export class RoomBroker extends DurableObject<Env> {
     const remaining = this.ctx
       .getWebSockets()
       .filter((sock) => !closedSockets.has(sock));
-    console.log(`[RoomBroker] alarm done remaining=${remaining.length} closed=${closedSockets.size}`);
-    if (remaining.length === 0 && closedSockets.size === 0) {
+    if (remaining.length === 0) {
       await this.ctx.storage.deleteAll();
-      console.log(`[RoomBroker] alarm deleteAll done`);
     } else if (nextAlarmAt !== null) {
       await this.ctx.storage.setAlarm(nextAlarmAt);
     }

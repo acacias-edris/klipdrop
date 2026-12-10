@@ -54,9 +54,10 @@ function persistActiveRoom(code: string): void {
   if (!isTauriRuntime()) {
     try {
       const url = new URL(window.location.href);
-      if (normalizeRoomCode(url.searchParams.get("room") ?? "") !== code) {
+      if (url.searchParams.get("room") !== code) {
         url.searchParams.set("room", code);
-        window.history.replaceState({}, "", url.toString());
+        const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState(null, "", nextUrl);
       }
     } catch {
       // Ignore history API errors
@@ -79,20 +80,20 @@ function parseInitialParams(): {
   if (isValidRoomCode(rawRoom)) {
     return { demoMode, guestParam, initialRoom: rawRoom };
   }
-  if (demoMode) {
-    return { demoMode, guestParam, initialRoom: "KLP742" };
-  }
-  try {
-    const savedRoom = normalizeRoomCode(
-      window.sessionStorage.getItem(SESSION_ROOM_KEY) ?? ""
-    );
-    if (isValidRoomCode(savedRoom)) {
-      return { demoMode, guestParam, initialRoom: savedRoom };
+  if (!demoMode) {
+    try {
+      const savedRoom = normalizeRoomCode(
+        window.sessionStorage.getItem(SESSION_ROOM_KEY) ?? ""
+      );
+      if (isValidRoomCode(savedRoom)) {
+        return { demoMode, guestParam, initialRoom: savedRoom };
+      }
+    } catch {
+      // Ignore storage errors
     }
-  } catch {
-    // Ignore storage errors
+    return { demoMode, guestParam, initialRoom: generateRoomCode() };
   }
-  return { demoMode, guestParam, initialRoom: generateRoomCode() };
+  return { demoMode, guestParam, initialRoom: "KLP742" };
 }
 
 export function useKlipDropEngine(
@@ -119,7 +120,7 @@ export function useKlipDropEngine(
         id: "local-pending",
         name: guestParam ? `${meta.deviceName} (Guest)` : meta.deviceName,
         os: meta.os,
-        path: "lan",
+        path: "local",
         isThisDevice: true,
         trusted: true,
       },
@@ -206,6 +207,7 @@ export function useKlipDropEngine(
             if (disposed) return;
             const clean = normalizeRoomCode(nextCode);
             if (!isValidRoomCode(clean)) return;
+            persistActiveRoom(clean);
             setRoomCode((prev) => (prev === clean ? prev : clean));
           },
           onPeersChanged: (nextPeers) => {
@@ -307,6 +309,14 @@ export function useKlipDropEngine(
       void current?.disconnect();
     };
   }, [demoMode, guestParam, roomCode]);
+
+  const rotatePairingCode = useCallback(() => {
+    if (demoMode || guestModeActive) return;
+    const nextRoom = generateRoomCode();
+    persistActiveRoom(nextRoom);
+    setRoomCode(nextRoom);
+    toast(`Started new room ${formatRoomCode(nextRoom)}`);
+  }, [demoMode, guestModeActive]);
 
   const handleToggleGuestDrop = useCallback(
     (enabled: boolean) => {
@@ -464,7 +474,7 @@ export function useKlipDropEngine(
         kind,
         content: isSensitive ? "" : trimmed,
         sourceDevice: thisDeviceName,
-        sourcePath: "lan",
+        sourcePath: "local",
         relativeTime: "Just now",
         sensitive: isSensitive,
         masked: isSensitive,
@@ -499,7 +509,7 @@ export function useKlipDropEngine(
         imageSizeLabel: formatBytes(file.size),
         imagePreviewUrl: previewUrl,
         sourceDevice: thisDeviceName,
-        sourcePath: "lan",
+        sourcePath: "local",
         relativeTime: "Just now",
       };
       setClips((prev) => [nextClip, ...prev]);
@@ -658,6 +668,7 @@ export function useKlipDropEngine(
     guestModeActive,
     roomCode,
     pairingCode: formatRoomCode(roomCode),
+    rotatePairingCode,
     qrMatrix,
     guestLinkUrl,
     guestDropEnabled,

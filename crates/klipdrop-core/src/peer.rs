@@ -2143,7 +2143,7 @@ async fn handle_control_message(
 
             if kind == ClipboardKind::Image {
                 if let Some(tid) = image_transfer_id {
-                    guard.incoming.register_inline_image(
+                    let _ = guard.incoming.register_inline_image(
                         peer_id,
                         &device_name,
                         path,
@@ -2237,6 +2237,16 @@ async fn handle_control_message(
                                     error: Some("invalid_path".to_owned()),
                                 }],
                             ),
+                            OfferGateResult::RejectLimit { error } => (
+                                ctrl_opt,
+                                vec![ControlMessage::FileAck {
+                                    transfer_id,
+                                    status: FileAckStatus::Error,
+                                    bytes_received: 0,
+                                    sha256: String::new(),
+                                    error: Some(error.to_owned()),
+                                }],
+                            ),
                             OfferGateResult::QueuePending { clean_rel } => {
                                 if let Some(s) = guard.sessions.get_mut(peer_id) {
                                     s.guest_batches.insert(batch_id.clone(), (next_files, next_bytes));
@@ -2273,6 +2283,16 @@ async fn handle_control_message(
                                 bytes_received: 0,
                                 sha256: String::new(),
                                 error: Some("invalid_path".to_owned()),
+                            }],
+                        ),
+                        OfferGateResult::RejectLimit { error } => (
+                            ctrl_opt,
+                            vec![ControlMessage::FileAck {
+                                transfer_id,
+                                status: FileAckStatus::Error,
+                                bytes_received: 0,
+                                sha256: String::new(),
+                                error: Some(error.to_owned()),
                             }],
                         ),
                         OfferGateResult::QueuePending { clean_rel } => {

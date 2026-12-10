@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-duplicate-policy"
+description = "Enables the set_duplicate_policy command without any pre-configured scope."
+commands.allow = ["set_duplicate_policy"]
+
+[[permission]]
+identifier = "deny-set-duplicate-policy"
+description = "Denies the set_duplicate_policy command without any pre-configured scope."
+commands.deny = ["set_duplicate_policy"]

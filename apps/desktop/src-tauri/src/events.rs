@@ -138,6 +138,7 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
                 .clipboard_sync
                 .apply_remote_clip(
                     app,
+                    Some(&item_id),
                     kind,
                     text.as_deref(),
                     image_bytes.as_deref(),

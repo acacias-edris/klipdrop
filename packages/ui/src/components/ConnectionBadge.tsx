@@ -9,8 +9,13 @@ export interface ConnectionBadgeProps {
 
 const PATH_CONFIG: Record<
   ConnectionPath,
-  { label: string; colorVar: string }
+  { label: string; colorVar: string; neutral?: boolean }
 > = {
+  local: {
+    label: "This device",
+    colorVar: "var(--text-secondary)",
+    neutral: true,
+  },
   lan: {
     label: "LAN Direct",
     colorVar: "var(--status-lan)",
@@ -41,9 +46,12 @@ export function ConnectionBadge({
   return (
     <div className="inline-flex min-w-0 flex-col gap-1 select-none">
       <span
-        className="inline-flex h-6 w-fit max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 text-[12px] font-medium leading-tight text-[var(--text-primary)] kd-transition"
+        className="inline-flex h-6 w-fit max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 text-[12px] font-medium leading-tight kd-transition"
         style={{
-          backgroundColor: `color-mix(in srgb, ${cfg.colorVar} 12%, var(--bg-elevated))`,
+          color: cfg.neutral ? "var(--text-secondary)" : "var(--text-primary)",
+          backgroundColor: cfg.neutral
+            ? "var(--bg-elevated)"
+            : `color-mix(in srgb, ${cfg.colorVar} 12%, var(--bg-elevated))`,
         }}
       >
         <span

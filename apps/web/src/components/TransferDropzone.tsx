@@ -93,7 +93,7 @@ export function TransferDropzone({
         <span>
           <span className="block text-[14px] font-medium text-[var(--text-primary)]">
             {disabled
-              ? "Pair a device to send files"
+              ? "Pair a device, then drop files here"
               : `Drop files or folders to send to ${targetDeviceName}`}
           </span>
           <span className="block text-[12px] text-[var(--text-secondary)]">

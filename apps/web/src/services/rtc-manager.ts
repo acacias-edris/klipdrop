@@ -16,6 +16,7 @@ import type { ConnectionPath, PeerDevice } from "@klipdrop/ui";
 import {
   generateNonce,
   isPeerTrusted,
+  setPeerTrusted,
   verifyHelloSignature,
   type LocalIdentity,
 } from "./identity";
@@ -50,16 +51,57 @@ export interface RtcManagerCallbacks {
 
 const DEFAULT_STUN: IceServerEntry[] = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 
-export function resolveSignalingEndpoints(): { wsBase: string; httpBase: string } {
-  const configured = (import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim();
-  if (configured) {
-    const clean = configured.replace(/\/+$/, "");
-    const wsBase = clean.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-    const httpBase = clean.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
-    return { wsBase, httpBase };
+function reconnectTokenStorageKey(room: string, peerId: string): string {
+  return `klipdrop_reconnect_${room}_${peerId}`;
+}
+
+function loadStoredReconnectToken(room: string, peerId: string): string | null {
+  if (typeof window === "undefined" || !room || !peerId) return null;
+  try {
+    const token = window.sessionStorage.getItem(reconnectTokenStorageKey(room, peerId));
+    return token && token.trim().length > 0 ? token.trim() : null;
+  } catch {
+    return null;
   }
+}
+
+function saveStoredReconnectToken(room: string, peerId: string, token: string): void {
+  if (typeof window === "undefined" || !room || !peerId || !token) return;
+  try {
+    window.sessionStorage.setItem(reconnectTokenStorageKey(room, peerId), token);
+  } catch {
+    // Ignore storage errors in restricted browsing contexts
+  }
+}
+
+export function resolveSignalingEndpoints(): { wsBase: string; httpBase: string } {
   const rawHost = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1";
   const host = !rawHost || rawHost === "tauri.localhost" ? "127.0.0.1" : rawHost;
+  const configured = (import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim();
+
+  if (configured) {
+    const clean = configured.replace(/\/+$/, "");
+    const repaired = clean.startsWith(":")
+      ? `ws://${host}${clean}`
+      : clean.replace(/^(wss?|https?):\/\/:/i, `$1://${host}:`);
+
+    try {
+      const parsed = new URL(repaired);
+      if (parsed.hostname) {
+        const base = `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`.replace(
+          /\/+$/,
+          ""
+        );
+        return {
+          wsBase: base.replace(/^https:/, "wss:").replace(/^http:/, "ws:"),
+          httpBase: base.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
+        };
+      }
+    } catch {
+      // Fall back to current origin host when VITE_SIGNALING_URL is malformed.
+    }
+  }
+
   return {
     wsBase: `ws://${host}:8787`,
     httpBase: `http://${host}:8787`,
@@ -113,6 +155,8 @@ export class RtcManager {
   private statsTimer: number | null = null;
   private visibilityHandler: (() => void) | null = null;
   private onlineHandler: (() => void) | null = null;
+  private pageHideHandler: (() => void) | null = null;
+  private pageShowHandler: ((event: PageTransitionEvent) => void) | null = null;
   private roomCode = "";
   private localGuestMode = false;
   private hostGuestDropEnabled = false;
@@ -122,6 +166,7 @@ export class RtcManager {
   private turnRequestedForRoom = false;
   private turnPendingResolvers: Array<() => void> = [];
   private resumeToken: string | null = null;
+  private signalQueue: Promise<void> = Promise.resolve();
 
   constructor(identity: LocalIdentity, callbacks: RtcManagerCallbacks) {
     this.identity = identity;
@@ -197,9 +242,12 @@ export class RtcManager {
 
   updatePeerTrust(peerId: string, trusted: boolean): void {
     const session = this.sessions.get(peerId);
-    if (!session) return;
-    if (trusted && (session.isGuestPeer || (this.hostGuestDropEnabled && !session.trusted))) {
+    if (!session || this.localGuestMode || session.isGuestPeer) return;
+    if (trusted && this.hostGuestDropEnabled && !session.trusted) {
       return;
+    }
+    if (session.meta.publicKey) {
+      setPeerTrusted(session.meta.publicKey, peerId, session.meta.deviceName, trusted);
     }
     session.trusted = trusted;
     this.emitPeers();
@@ -212,7 +260,8 @@ export class RtcManager {
     this.roomCode = roomCode;
     this.localGuestMode = guestMode;
     this.turnRequestedForRoom = false;
-    this.resumeToken = null;
+    this.resumeToken = loadStoredReconnectToken(roomCode, this.identity.deviceId);
+    this.signalQueue = Promise.resolve();
     this.clearTurnTimers();
 
     const { wsBase, httpBase } = resolveSignalingEndpoints();
@@ -234,6 +283,7 @@ export class RtcManager {
     this.clearTurnTimers();
     this.turnRequestedForRoom = false;
     this.resumeToken = null;
+    this.signalQueue = Promise.resolve();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -309,10 +359,47 @@ export class RtcManager {
     });
 
     ws.addEventListener("message", (event) => {
+      if (this.ws !== ws) return;
       if (typeof event.data !== "string" || event.data === "pong") return;
       try {
         const msg = JSON.parse(event.data) as SignalingMessage;
-        void this.handleSignal(msg);
+        if (msg.type === "welcome") {
+          if (msg.payload?.resumeToken) {
+            this.resumeToken = msg.payload.resumeToken;
+            saveStoredReconnectToken(
+              this.roomCode,
+              this.identity.deviceId,
+              msg.payload.resumeToken
+            );
+          }
+          return;
+        }
+        if (msg.type === "turn_credentials") {
+          this.applyTurnCredentials(msg.payload);
+          return;
+        }
+        if (msg.type === "error") {
+          if (
+            msg.payload.code === "turn_denied" ||
+            msg.payload.code === "turn_rate_limited" ||
+            msg.payload.code === "turn_unavailable"
+          ) {
+            while (this.turnPendingResolvers.length > 0) {
+              const resolve = this.turnPendingResolvers.shift();
+              resolve?.();
+            }
+          }
+          this.callbacks.onNotice(msg.payload.message);
+          return;
+        }
+        this.signalQueue = this.signalQueue
+          .then(async () => {
+            if (this.ws !== ws || this.manuallyDisconnected) return;
+            await this.handleSignal(msg);
+          })
+          .catch(() => {
+            // Keep signaling queue alive after transient errors
+          });
       } catch {
         // Ignore malformed signaling frames
       }
@@ -368,6 +455,39 @@ export class RtcManager {
         }
       };
       window.addEventListener("online", this.onlineHandler);
+
+      this.pageHideHandler = () => {
+        this.manuallyDisconnected = true;
+        if (this.reconnectTimer !== null) {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        if (this.heartbeatTimer !== null) {
+          window.clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
+        if (
+          this.ws &&
+          (this.ws.readyState === WebSocket.OPEN ||
+            this.ws.readyState === WebSocket.CONNECTING)
+        ) {
+          try {
+            this.ws.close(1000, "Page refresh");
+          } catch {
+            // Ignore close errors during page unload
+          }
+        }
+      };
+      window.addEventListener("pagehide", this.pageHideHandler);
+      window.addEventListener("beforeunload", this.pageHideHandler);
+
+      this.pageShowHandler = (event: PageTransitionEvent) => {
+        if (event.persisted && this.roomCode) {
+          this.manuallyDisconnected = false;
+          this.openWebSocket();
+        }
+      };
+      window.addEventListener("pageshow", this.pageShowHandler);
     }
   }
 
@@ -379,6 +499,15 @@ export class RtcManager {
     if (this.onlineHandler && typeof window !== "undefined") {
       window.removeEventListener("online", this.onlineHandler);
       this.onlineHandler = null;
+    }
+    if (this.pageHideHandler && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.pageHideHandler);
+      window.removeEventListener("beforeunload", this.pageHideHandler);
+      this.pageHideHandler = null;
+    }
+    if (this.pageShowHandler && typeof window !== "undefined") {
+      window.removeEventListener("pageshow", this.pageShowHandler);
+      this.pageShowHandler = null;
     }
   }
 
@@ -539,6 +668,11 @@ export class RtcManager {
       case "welcome": {
         if (msg.payload?.resumeToken) {
           this.resumeToken = msg.payload.resumeToken;
+          saveStoredReconnectToken(
+            this.roomCode,
+            this.identity.deviceId,
+            msg.payload.resumeToken
+          );
         }
         break;
       }
@@ -560,12 +694,10 @@ export class RtcManager {
           const needsRefresh =
             existing &&
             (peerRejoined ||
+              selfJoined ||
               existing.pc.connectionState === "failed" ||
               existing.pc.connectionState === "closed" ||
-              existing.pc.connectionState === "disconnected" ||
-              (selfJoined &&
-                (existing.controlChannel?.readyState !== "open" ||
-                  existing.dataChannel?.readyState !== "open")));
+              existing.pc.connectionState === "disconnected");
           if (needsRefresh) {
             this.closePeer(peer.peerId);
           }
@@ -589,9 +721,12 @@ export class RtcManager {
         const session = this.sessions.get(msg.from);
         if (!session) return;
         await session.pc.setRemoteDescription(msg.payload);
+        if (this.sessions.get(msg.from) !== session) return;
         await this.flushPendingIce(session);
         const answer = await session.pc.createAnswer();
+        if (this.sessions.get(msg.from) !== session) return;
         await session.pc.setLocalDescription(answer);
+        if (this.sessions.get(msg.from) !== session) return;
         if (session.pc.localDescription) {
           this.sendSignal({
             v: PROTOCOL_VERSION,
@@ -609,6 +744,7 @@ export class RtcManager {
         const session = this.sessions.get(msg.from);
         if (!session) return;
         await session.pc.setRemoteDescription(msg.payload);
+        if (this.sessions.get(msg.from) !== session) return;
         await this.flushPendingIce(session);
         break;
       }
@@ -623,7 +759,11 @@ export class RtcManager {
         break;
       }
       case "error": {
-        if (msg.payload.code === "turn_denied" || msg.payload.code === "turn_rate_limited") {
+        if (
+          msg.payload.code === "turn_denied" ||
+          msg.payload.code === "turn_rate_limited" ||
+          msg.payload.code === "turn_unavailable"
+        ) {
           while (this.turnPendingResolvers.length > 0) {
             const resolve = this.turnPendingResolvers.shift();
             resolve?.();
@@ -640,7 +780,8 @@ export class RtcManager {
       iceServers: this.iceServers as RTCIceServer[],
     });
 
-    const initialTrusted = isPeerTrusted(meta.publicKey);
+    const initialTrusted =
+      !this.localGuestMode && !meta.guestMode && isPeerTrusted(meta.publicKey);
     const isGuestPeer = meta.guestMode || (this.hostGuestDropEnabled && !initialTrusted);
     const session: PeerSession = {
       meta,
@@ -658,7 +799,7 @@ export class RtcManager {
     this.sessions.set(meta.peerId, session);
 
     pc.addEventListener("icecandidate", (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate || this.sessions.get(meta.peerId) !== session) return;
       this.sendSignal({
         v: PROTOCOL_VERSION,
         type: "ice_candidate",
@@ -676,6 +817,7 @@ export class RtcManager {
     });
 
     pc.addEventListener("connectionstatechange", () => {
+      if (this.sessions.get(meta.peerId) !== session) return;
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         this.closePeer(meta.peerId);
         this.emitPeers();
@@ -685,6 +827,7 @@ export class RtcManager {
     });
 
     pc.addEventListener("datachannel", (event) => {
+      if (this.sessions.get(meta.peerId) !== session) return;
       this.attachDataChannel(session, event.channel);
     });
 
@@ -698,7 +841,9 @@ export class RtcManager {
       session.makingOffer = true;
       try {
         const offer = await pc.createOffer();
+        if (this.sessions.get(meta.peerId) !== session) return;
         await pc.setLocalDescription(offer);
+        if (this.sessions.get(meta.peerId) !== session) return;
         if (pc.localDescription) {
           this.sendSignal({
             v: PROTOCOL_VERSION,
@@ -720,9 +865,11 @@ export class RtcManager {
     if (channel.label === "control") {
       session.controlChannel = channel;
       channel.addEventListener("open", () => {
+        if (this.sessions.get(session.meta.peerId) !== session) return;
         void this.sendHello(session);
       });
       channel.addEventListener("message", (event) => {
+        if (this.sessions.get(session.meta.peerId) !== session) return;
         if (typeof event.data !== "string") return;
         try {
           const msg = parseControlMessage(event.data);
@@ -735,9 +882,11 @@ export class RtcManager {
       channel.binaryType = "arraybuffer";
       session.dataChannel = channel;
       channel.addEventListener("open", () => {
+        if (this.sessions.get(session.meta.peerId) !== session) return;
         this.maybeNotifyPeerReady(session);
       });
       channel.addEventListener("message", (event) => {
+        if (this.sessions.get(session.meta.peerId) !== session) return;
         if (!(event.data instanceof ArrayBuffer)) return;
         try {
           const frame = decodeDataFrame(event.data);
@@ -802,7 +951,8 @@ export class RtcManager {
         os: msg.os as PeerOs,
         publicKey: msg.publicKey,
       };
-      const inStore = isPeerTrusted(msg.publicKey);
+      const inStore =
+        !this.localGuestMode && !session.isGuestPeer && isPeerTrusted(msg.publicKey);
       if (this.hostGuestDropEnabled && !inStore) {
         session.isGuestPeer = true;
       }
@@ -935,6 +1085,7 @@ export class RtcManager {
   private closePeer(peerId: string): void {
     const session = this.sessions.get(peerId);
     if (!session) return;
+    this.sessions.delete(peerId);
     try {
       session.controlChannel?.close();
       session.dataChannel?.close();
@@ -942,7 +1093,6 @@ export class RtcManager {
     } catch {
       // Ignore teardown errors
     }
-    this.sessions.delete(peerId);
   }
 
   private emitPeers(): void {
@@ -952,7 +1102,7 @@ export class RtcManager {
         id: this.identity.deviceId,
         name: this.identity.deviceName,
         os: this.identity.os,
-        path: "lan",
+        path: "local",
         isThisDevice: true,
         trusted: true,
       },

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use klipdrop_core::protocol::{
-    decode_data_frame, encode_data_frame, ControlMessage, DataChunkHeader, DuplicatePolicy,
-    FileAcceptAction, FileAckStatus, CHUNK_SIZE, FLAG_ABORT, FLAG_EOF,
+    decode_data_frame, encode_data_frame, ConnectionPath, ControlMessage, DataChunkHeader,
+    DuplicatePolicy, FileAcceptAction, FileAckStatus, CHUNK_SIZE, FLAG_ABORT, FLAG_EOF,
+    FLAG_INLINE_IMAGE,
 };
 use klipdrop_core::transfer::{
     sha256_bytes_hex, sha256_file_async, stream_file_frames, CancelFlag, DataChannelSink,
@@ -712,4 +713,230 @@ async fn trusted_peer_dotfiles_and_executables_require_manual_approval() {
             clean_rel: "photos/vacation.jpg".to_owned()
         }
     );
+}
+
+#[tokio::test]
+async fn rejects_stream_exceeding_offer_size_and_cleans_sidecars() {
+    let dir = TempDir::new().unwrap();
+    let mut mgr = IncomingTransferManager::new(dir.path().to_path_buf(), DuplicatePolicy::Rename, None);
+
+    let data = b"hello world!";
+    let responses = mgr
+        .handle_file_offer(
+            "peer-size",
+            false,
+            FileOfferInfo {
+                transfer_id: 501,
+                batch_id: "b-size".to_owned(),
+                rel_path: "bounded.txt".to_owned(),
+                size: 5,
+                mime: "text/plain".to_owned(),
+                sha256: sha256_bytes_hex(&data[..5]),
+                mtime_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(responses[0], ControlMessage::FileAccept { .. }));
+
+    let ack = mgr
+        .handle_data_frame(
+            "peer-size",
+            DataChunkHeader {
+                transfer_id: 501,
+                chunk_index: 0,
+                flags: FLAG_EOF,
+                payload_len: data.len() as u32,
+            },
+            data,
+        )
+        .await
+        .unwrap();
+    match ack {
+        Some(ControlMessage::FileAck { status, error, .. }) => {
+            assert_eq!(status, FileAckStatus::Error);
+            assert_eq!(error.as_deref(), Some("size_exceeded"));
+        }
+        other => panic!("expected size_exceeded FileAck, got {other:?}"),
+    }
+
+    assert!(!dir.path().join("bounded.txt").exists());
+    assert!(!dir.path().join("bounded.txt.klipdrop.part").exists());
+    assert!(!dir.path().join("bounded.txt.klipdrop.meta").exists());
+}
+
+#[tokio::test]
+async fn enforces_active_transfer_pending_offer_disk_space_and_inline_image_caps() {
+    let dir = TempDir::new().unwrap();
+    let mut mgr = IncomingTransferManager::new(dir.path().to_path_buf(), DuplicatePolicy::Rename, None);
+
+    // Reject absurdly huge offer when offer.size + 1 GiB > available disk space.
+    let space_res = mgr
+        .handle_file_offer(
+            "peer-cap",
+            false,
+            FileOfferInfo {
+                transfer_id: 1,
+                batch_id: "b-space".to_owned(),
+                rel_path: "sub/huge.bin".to_owned(),
+                size: u64::MAX - 2048,
+                mime: "application/octet-stream".to_owned(),
+                sha256: "0".repeat(64),
+                mtime_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &space_res[0],
+        ControlMessage::FileAck {
+            status: FileAckStatus::Error,
+            error: Some(err),
+            ..
+        } if err == "insufficient_disk_space"
+    ));
+    assert!(!dir.path().join("sub").exists());
+
+    // Enforce max 8 active transfers per peer.
+    for tid in 10..18u32 {
+        let res = mgr
+            .handle_file_offer(
+                "peer-active",
+                false,
+                FileOfferInfo {
+                    transfer_id: tid,
+                    batch_id: "b-active".to_owned(),
+                    rel_path: format!("f{tid}.txt"),
+                    size: 16,
+                    mime: "text/plain".to_owned(),
+                    sha256: format!("{tid:064x}"),
+                    mtime_ms: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res[0], ControlMessage::FileAccept { .. }));
+    }
+    let ninth = mgr
+        .handle_file_offer(
+            "peer-active",
+            false,
+            FileOfferInfo {
+                transfer_id: 18,
+                batch_id: "b-active".to_owned(),
+                rel_path: "f18.txt".to_owned(),
+                size: 16,
+                mime: "text/plain".to_owned(),
+                sha256: "1".repeat(64),
+                mtime_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &ninth[0],
+        ControlMessage::FileAck {
+            status: FileAckStatus::Error,
+            error: Some(err),
+            ..
+        } if err == "too_many_active_transfers"
+    ));
+
+    // Enforce max 256 pending offers per peer.
+    for tid in 1000..1256u32 {
+        let gate = mgr.gate_incoming_offer(
+            "peer-pending",
+            "PendingPeer",
+            false,
+            false,
+            true,
+            FileOfferInfo {
+                transfer_id: tid,
+                batch_id: "b-pend".to_owned(),
+                rel_path: format!("p{tid}.txt"),
+                size: 4,
+                mime: "text/plain".to_owned(),
+                sha256: "2".repeat(64),
+                mtime_ms: 1,
+            },
+        );
+        assert!(matches!(gate, OfferGateResult::QueuePending { .. }));
+    }
+    let gate_257 = mgr.gate_incoming_offer(
+        "peer-pending",
+        "PendingPeer",
+        false,
+        false,
+        true,
+        FileOfferInfo {
+            transfer_id: 1256,
+            batch_id: "b-pend".to_owned(),
+            rel_path: "p1256.txt".to_owned(),
+            size: 4,
+            mime: "text/plain".to_owned(),
+            sha256: "2".repeat(64),
+            mtime_ms: 1,
+        },
+    );
+    assert_eq!(
+        gate_257,
+        OfferGateResult::RejectLimit {
+            error: "too_many_pending_offers"
+        }
+    );
+
+    // Enforce max 4 in-progress inline images per peer and 16 MiB total buffer cap.
+    for tid in 1..=4u32 {
+        assert!(mgr.register_inline_image(
+            "img-peer",
+            "ImgPeer",
+            ConnectionPath::Lan,
+            format!("item-{tid}"),
+            tid,
+            "image/png".to_owned(),
+            "a".repeat(64),
+            false,
+            1,
+        ));
+    }
+    assert!(!mgr.register_inline_image(
+        "img-peer",
+        "ImgPeer",
+        ConnectionPath::Lan,
+        "item-5".to_owned(),
+        5,
+        "image/png".to_owned(),
+        "a".repeat(64),
+        false,
+        1,
+    ));
+
+    let five_mib = vec![7u8; 5 * 1024 * 1024];
+    for (idx, tid) in [1u32, 2, 3].iter().enumerate() {
+        assert!(mgr.handle_inline_image_frame(
+            "img-peer",
+            DataChunkHeader {
+                transfer_id: *tid,
+                chunk_index: idx as u32,
+                flags: FLAG_INLINE_IMAGE,
+                payload_len: five_mib.len() as u32,
+            },
+            &five_mib,
+        ));
+    }
+    // 4th 5 MiB chunk would push total past 16 MiB -> rejected and drops state.
+    assert!(!mgr.handle_inline_image_frame(
+        "img-peer",
+        DataChunkHeader {
+            transfer_id: 4,
+            chunk_index: 0,
+            flags: FLAG_INLINE_IMAGE,
+            payload_len: five_mib.len() as u32,
+        },
+        &five_mib,
+    ));
 }

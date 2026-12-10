@@ -16,20 +16,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::clipboard_codec::{
-    classify_clipboard_text, decode_png_to_rgba, encode_rgba_to_png, rgba_digest_hex, sha256_hex,
-    EchoGuard,
+    classify_clipboard_text, decode_png_to_rgba, encode_rgba_to_png, normalized_text_sha256,
+    rgba_digest_hex, sha256_hex, EchoGuard,
 };
 use crate::clipboard_concealed::is_concealed;
 use crate::state::{DesktopState, DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL};
 
 pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
 pub const SECRET_CLEAR_DELAY: Duration = Duration::from_secs(45);
-
-fn normalized_text_sha256(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n");
-    let stripped = normalized.trim_end_matches('\0');
-    sha256_hex(stripped.as_bytes())
-}
 
 fn spawn_secret_auto_clear(app: AppHandle, secret_sha: String) {
     tauri::async_runtime::spawn(async move {
@@ -78,26 +72,27 @@ impl ClipboardSyncController {
         self.paused.store(paused, Ordering::Release);
     }
 
-    pub fn suppress_text(&self, text: &str) {
+    pub fn suppress_text(&self, item_id: Option<&str>, text: &str) {
         let sha = normalized_text_sha256(text);
         if let Ok(mut g) = self.guard.lock() {
-            g.record_remote_text(sha, Instant::now());
+            g.record_remote_text(item_id, sha, Instant::now());
         }
     }
 
-    pub fn suppress_image_png(&self, png_bytes: &[u8]) {
+    pub fn suppress_image_png(&self, item_id: Option<&str>, png_bytes: &[u8]) {
         let png_sha = sha256_hex(png_bytes);
         let rgba_sha = decode_png_to_rgba(png_bytes)
             .ok()
             .map(|(w, h, rgba)| rgba_digest_hex(w, h, &rgba));
         if let Ok(mut g) = self.guard.lock() {
-            g.record_remote_image(png_sha, rgba_sha, Instant::now());
+            g.record_remote_image(item_id, Some(png_sha), rgba_sha, Instant::now());
         }
     }
 
     pub async fn apply_remote_clip(
         &self,
         app: &AppHandle,
+        item_id: Option<&str>,
         kind: ClipboardKind,
         text: Option<&str>,
         image_bytes: Option<&[u8]>,
@@ -113,25 +108,35 @@ impl ClipboardSyncController {
                 let Some(txt) = text else {
                     return Ok(());
                 };
-                self.suppress_text(txt);
+                self.suppress_text(item_id, txt);
                 let secret_sha = normalized_text_sha256(txt);
                 let txt_owned = txt.to_owned();
                 let app_for_write = app_clone.clone();
-                tokio::task::spawn_blocking(move || {
+                let read_back_sha = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
                     if sensitive {
                         app_for_write
                             .clipboard()
                             .write_secret(txt_owned)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string())?;
                     } else {
                         app_for_write
                             .clipboard()
                             .write_text(txt_owned)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string())?;
                     }
+                    Ok(app_for_write
+                        .clipboard()
+                        .read_text()
+                        .ok()
+                        .map(|rb| normalized_text_sha256(&rb)))
                 })
                 .await
                 .map_err(|e| format!("clipboard write join failed: {e}"))??;
+                if let Some(rb_sha) = read_back_sha {
+                    if let Ok(mut g) = self.guard.lock() {
+                        g.record_remote_text(item_id, rb_sha, Instant::now());
+                    }
+                }
                 if sensitive {
                     spawn_secret_auto_clear(app_clone, secret_sha);
                 }
@@ -144,17 +149,39 @@ impl ClipboardSyncController {
                 let png_sha = sha256_hex(png_bytes);
                 let rgba_sha = rgba_digest_hex(width, height, &rgba);
                 if let Ok(mut g) = self.guard.lock() {
-                    g.record_remote_image(png_sha, Some(rgba_sha), Instant::now());
+                    g.record_remote_image(item_id, Some(png_sha), Some(rgba_sha), Instant::now());
                 }
-                tokio::task::spawn_blocking(move || {
+                let read_back_digests = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), String> {
                     let img = Image::new_owned(rgba, width, height);
                     app_clone
                         .clipboard()
                         .write_image(&img)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?;
+                    if let Ok(rb) = app_clone.clipboard().read_image() {
+                        let rb_w = rb.width();
+                        let rb_h = rb.height();
+                        let rb_rgba = rb.rgba();
+                        let rb_rgba_sha = Some(rgba_digest_hex(rb_w, rb_h, rb_rgba));
+                        let rb_png_sha = encode_rgba_to_png(rb_w, rb_h, rb_rgba)
+                            .ok()
+                            .map(|b| sha256_hex(&b));
+                        Ok((rb_png_sha, rb_rgba_sha))
+                    } else {
+                        Ok((None, None))
+                    }
                 })
                 .await
                 .map_err(|e| format!("clipboard image write join failed: {e}"))??;
+                if read_back_digests.0.is_some() || read_back_digests.1.is_some() {
+                    if let Ok(mut g) = self.guard.lock() {
+                        g.record_remote_image(
+                            item_id,
+                            read_back_digests.0,
+                            read_back_digests.1,
+                            Instant::now(),
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -342,7 +369,7 @@ impl ClipboardSyncController {
                 let suppressed = self
                     .guard
                     .lock()
-                    .map(|g| g.is_suppressed_png(&png_sha, now))
+                    .map(|mut g| g.is_suppressed_png(&png_sha, now))
                     .unwrap_or(false);
                 if !suppressed {
                     return PollUpdate::Image { png_bytes };
@@ -413,7 +440,7 @@ async fn emit_local_clipboard(
             image_bytes_len,
             peer_id,
             device_name: device_name.to_owned(),
-            path: ConnectionPath::Lan,
+            path: ConnectionPath::Local,
             sensitive,
             masked: sensitive,
             created_at,
@@ -444,14 +471,14 @@ impl ClipboardBackend for TauriClipboardBackend {
 
     async fn write_text(&self, text: &str) -> Result<(), CoreError> {
         self.sync
-            .apply_remote_clip(&self.app, ClipboardKind::Text, Some(text), None, false)
+            .apply_remote_clip(&self.app, None, ClipboardKind::Text, Some(text), None, false)
             .await
             .map_err(|e| CoreError::Io(std::io::Error::other(e)))
     }
 
     async fn write_secret(&self, secret: &str) -> Result<(), CoreError> {
         self.sync
-            .apply_remote_clip(&self.app, ClipboardKind::Otp, Some(secret), None, true)
+            .apply_remote_clip(&self.app, None, ClipboardKind::Otp, Some(secret), None, true)
             .await
             .map_err(|e| CoreError::Io(std::io::Error::other(e)))
     }
@@ -472,7 +499,7 @@ impl ClipboardBackend for TauriClipboardBackend {
 
     async fn write_image_png(&self, png_bytes: &[u8]) -> Result<(), CoreError> {
         self.sync
-            .apply_remote_clip(&self.app, ClipboardKind::Image, None, Some(png_bytes), false)
+            .apply_remote_clip(&self.app, None, ClipboardKind::Image, None, Some(png_bytes), false)
             .await
             .map_err(|e| CoreError::Io(std::io::Error::other(e)))
     }

@@ -1,4 +1,4 @@
-export type ConnectionPath = "lan" | "p2p" | "relay";
+export type ConnectionPath = "local" | "lan" | "p2p" | "relay";
 
 export type DeviceOs = "windows" | "macos" | "linux" | "android" | "ios" | "web";
 

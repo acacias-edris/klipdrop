@@ -48,6 +48,7 @@ export default function App() {
     demoMode,
     guestModeActive,
     pairingCode,
+    rotatePairingCode,
     qrMatrix,
     guestLinkUrl,
     guestDropEnabled,
@@ -64,7 +65,6 @@ export default function App() {
     saveDirName,
     canPickDirectory,
     pendingFilesCount,
-    hasRemoteHistory,
     handleToggleGuestDrop,
     handleJoinRoom,
     handleToggleTrust,
@@ -90,7 +90,27 @@ export default function App() {
     guestModeActive ? "transfers" : "scratchpad"
   );
   const [windowDragging, setWindowDragging] = useState(false);
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
   const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const updateOffset = () => {
+      const hiddenBottom = Math.max(
+        0,
+        Math.round(window.innerHeight - vv.height - vv.offsetTop)
+      );
+      setKeyboardOffset(hiddenBottom);
+    };
+    updateOffset();
+    vv.addEventListener("resize", updateOffset);
+    vv.addEventListener("scroll", updateOffset);
+    return () => {
+      vv.removeEventListener("resize", updateOffset);
+      vv.removeEventListener("scroll", updateOffset);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -135,6 +155,12 @@ export default function App() {
   }, [pushPastedImage]);
 
   useEffect(() => {
+    if (remoteDevices.length === 0) {
+      dragDepthRef.current = 0;
+      setWindowDragging(false);
+      return;
+    }
+
     const onDragEnter = (event: DragEvent) => {
       if (!event.dataTransfer?.types?.includes("Files")) return;
       event.preventDefault();
@@ -173,7 +199,7 @@ export default function App() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, [handleFilesSelected]);
+  }, [handleFilesSelected, remoteDevices.length]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -215,9 +241,10 @@ export default function App() {
 
   const handlePushClip = (event: FormEvent) => {
     event.preventDefault();
+    if (remoteDevices.length === 0) return;
     if (pushTextClip(draftClip)) {
       setDraftClip("");
-      toast("Pushed to live scratchpad");
+      toast("Sent clipboard item");
     }
   };
 
@@ -288,8 +315,8 @@ export default function App() {
             <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
               Device Radar
             </h2>
-            <span className="font-mono-data rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)]">
-              {devices.length}
+            <span className="font-mono-data tabular-nums rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)]">
+              {remoteDevices.length}
             </span>
           </div>
 
@@ -316,11 +343,7 @@ export default function App() {
                   Waiting for peers
                 </p>
                 <p className="text-[12px] text-[var(--text-secondary)]">
-                  Share code{" "}
-                  <span className="font-mono-data font-semibold text-[var(--text-primary)]">
-                    {pairingCode}
-                  </span>{" "}
-                  via Pair Device.
+                  Click Pair Device (+) to reveal a temporary pairing code.
                 </p>
               </div>
             ) : null}
@@ -384,7 +407,7 @@ export default function App() {
                   className="hidden items-stretch gap-2 md:flex"
                 >
                   <label htmlFor="desktop-clip-input" className="sr-only">
-                    Push text, URL, or OTP to room devices
+                    Send text, URL, or code to room devices
                   </label>
                   <input
                     id="desktop-clip-input"
@@ -394,15 +417,16 @@ export default function App() {
                     spellCheck={false}
                     value={draftClip}
                     onChange={(event) => setDraftClip(event.target.value)}
-                    placeholder="Push text, URL, OTP, or Ctrl+V screenshot…"
+                    placeholder="Paste text, URL, or code…"
                     className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                   <button
                     type="submit"
-                    className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)]"
+                    disabled={remoteDevices.length === 0}
+                    className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>Push</span>
+                    <span>Send</span>
                   </button>
                 </form>
 
@@ -417,7 +441,12 @@ export default function App() {
                       Scratchpad is empty
                     </p>
                     <p className="text-[12px] text-[var(--text-secondary)]">
-                      Copy text on any paired device, push above, or paste a screenshot.
+                      <span className="md:hidden">
+                        Copy text on any paired device, or use the box below to send.
+                      </span>
+                      <span className="hidden md:inline">
+                        Copy text on any paired device, push above, or paste a screenshot.
+                      </span>
                     </p>
                   </div>
                 ) : (
@@ -463,7 +492,7 @@ export default function App() {
             <div className="flex flex-col gap-3">
               <TransferDropzone
                 targetDeviceName={targetDevice?.name ?? "Paired Device"}
-                disabled={!targetDevice && !hasRemoteHistory}
+                disabled={remoteDevices.length === 0}
                 onFilesSelected={handleFilesSelected}
                 onPickFiles={
                   isDesktop ? () => handlePickFiles(targetDevice) : undefined
@@ -545,9 +574,11 @@ export default function App() {
                   <p className="text-[14px] font-medium text-[var(--text-primary)]">
                     No active transfers
                   </p>
-                  <p className="text-[12px] text-[var(--text-secondary)]">
-                    Drop files anywhere in this window to start streaming.
-                  </p>
+                  {remoteDevices.length > 0 ? (
+                    <p className="text-[12px] text-[var(--text-secondary)]">
+                      Drop files anywhere in this window to start streaming.
+                    </p>
+                  ) : null}
                 </div>
               ) : (
                 <div className="flex flex-col gap-3">
@@ -570,12 +601,25 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile (<768px): Sticky "Send Clipboard" quick-push bar */}
+      {/* Mobile (<768px): Sticky quick-send bar */}
       {!guestModeActive ? (
-        <div className="fixed inset-x-0 bottom-[calc(60px_+_env(safe-area-inset-bottom))] z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden">
+        <div
+          className="fixed inset-x-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden"
+          style={{
+            bottom:
+              keyboardOffset > 0
+                ? `${keyboardOffset}px`
+                : "calc(60px + env(safe-area-inset-bottom))",
+          }}
+        >
+          {remoteDevices.length === 0 ? (
+            <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              0 devices · Tap + to pair
+            </p>
+          ) : null}
           <div className="flex items-center gap-2">
             <label htmlFor="mobile-clip-input" className="sr-only">
-              Paste text or code to send
+              Paste text, URL, or code
             </label>
             <input
               id="mobile-clip-input"
@@ -585,16 +629,18 @@ export default function App() {
               spellCheck={false}
               value={draftClip}
               onChange={(event) => setDraftClip(event.target.value)}
-              placeholder="Paste text or code to send…"
+              placeholder="Paste text, URL, or code…"
               className="kd-focus-ring h-11 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             <button
               type="button"
+              disabled={remoteDevices.length === 0}
               onClick={() => void handleQuickPushMobile()}
-              className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition"
+              aria-label="Send clipboard"
+              className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>Send Clipboard</span>
+              <span>Send</span>
             </button>
           </div>
         </div>
@@ -661,6 +707,8 @@ export default function App() {
       <PairDeviceModal
         open={pairModalOpen}
         pairingCode={pairingCode}
+        remotePeerCount={remoteDevices.length}
+        onNewRoom={demoMode || guestModeActive ? undefined : rotatePairingCode}
         qrMatrix={demoMode ? undefined : qrMatrix}
         guestLinkUrl={demoMode ? undefined : guestLinkUrl}
         guestDropEnabled={guestDropEnabled}

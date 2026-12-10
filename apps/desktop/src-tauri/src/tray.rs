@@ -144,7 +144,9 @@ async fn copy_pairing_code_from_tray(app: &AppHandle) {
         return;
     }
 
-    state.clipboard_sync.suppress_text(&code);
+    state
+        .clipboard_sync
+        .suppress_text(Some("tray-pairing-code"), &code);
     let app_for_clip = app.clone();
     let code_for_clip = code.clone();
     let res = tokio::task::spawn_blocking(move || {

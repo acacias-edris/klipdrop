@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-respond-file-offer"
+description = "Enables the respond_file_offer command without any pre-configured scope."
+commands.allow = ["respond_file_offer"]
+
+[[permission]]
+identifier = "deny-respond-file-offer"
+description = "Denies the respond_file_offer command without any pre-configured scope."
+commands.deny = ["respond_file_offer"]

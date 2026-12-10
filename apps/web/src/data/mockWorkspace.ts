@@ -26,7 +26,7 @@ export const INITIAL_DEVICES: PeerDevice[] = [
     id: "dev-mint-laptop",
     name: "Mint-Laptop",
     os: "linux",
-    path: "lan",
+    path: "local",
     isThisDevice: true,
     trusted: true,
   },
