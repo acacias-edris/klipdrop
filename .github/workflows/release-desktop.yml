@@ -114,6 +114,7 @@ jobs:
           VITE_APP_URL: https://klipdrop-chanxui.pages.dev
         with:
           projectPath: apps/desktop
+          tauriScript: pnpm tauri
           tagName: ${{ github.ref_name }}
           releaseName: KlipDrop ${{ github.ref_name }}
           releaseBody: See the assets below to download and install KlipDrop Desktop.
