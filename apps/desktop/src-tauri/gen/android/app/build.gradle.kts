@@ -14,6 +14,36 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val keystoreProperties = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+val signingStorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProperties.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+val signingStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProperties.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+val signingKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProperties.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+val signingKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+
+val resolvedKeystoreFile = signingStorePath?.let { path ->
+    val appRelative = file(path)
+    if (appRelative.exists()) appRelative else rootProject.file(path).takeIf { it.exists() }
+}
+val hasReleaseSigning =
+    resolvedKeystoreFile != null &&
+        !signingStorePassword.isNullOrBlank() &&
+        !signingKeyAlias.isNullOrBlank() &&
+        !signingKeyPassword.isNullOrBlank()
+
 android {
     compileSdk = 37
     namespace = "com.klipdrop.app"
@@ -22,8 +52,18 @@ android {
         applicationId = "com.klipdrop.app"
         minSdk = 24
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "2").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.2.0")
+    }
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = resolvedKeystoreFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -39,10 +79,15 @@ android {
             }
         }
         getByName("release") {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isMinifyEnabled = true
             optimization {
                enable = true
             }
             proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 *fileTree(".") {
                   include("**/*.pro")
                   exclude("build/**")

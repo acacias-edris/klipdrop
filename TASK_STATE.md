@@ -1,8 +1,8 @@
 # KlipDrop — Session Handoff State
 
-- **Current Phase:** Phase 6A Complete — All P0 & P1 security hardening, protocol/rate-limit enforcement, and UI/UX polish items in `CURRENT_TASK.md` implemented and verified.
+- **Current Phase:** Milestone 2 (Android Native Shell & Clipboard Engine) — Slices 2A, 2B, 2C, and 2D implemented; ready for `v0.2.0` tag / Android release APK verification.
 - **Active Branch:** `main`
-- **Last Verified Commit:** `24d709482b1b0d66557d4b78deac39fc70b57793` (plus unstaged P1-4, P1-1, P1-2, P1-5, P1-6, and `test-signaling.mjs` updates ready to commit)
+- **Last Verified Commit:** `24d709482b1b0d66557d4b78deac39fc70b57793` (plus Phase 6A polish & Milestone 2 Android work ready to commit)
 - **Completed Milestones:**
   - [x] Phase 0A: `DOCS_REFERENCE.md` live docs collected
   - [x] Phase 0B: Monorepo structure, `.gitignore`, `.rooignore`, `.cargo/config.toml`, `AGENTS.md`, `DESIGN_SYSTEM.md`
@@ -13,11 +13,15 @@
     - `P0-2`, `P1-4`, `P1-5`: Hardened `sanitize_rel_path`, `O_NOFOLLOW` + segment-by-segment directory creation, trusted dotfile/executable gating, chunk-by-chunk `offer.size` enforcement (`size_exceeded`), free disk headroom check (`offer.size + 1 GiB`), 8 active / 256 pending offer limits per peer, 16 MiB / 4-per-peer inline image caps, 40MP PNG decode limits, and OS `mark_downloaded` quarantine/Zone.Identifier markers.
     - `P0-3`, `P0-4`, `P0-5`, `P1-1`, `P1-2`: Added native concealed/password-manager clipboard detection (`clipboard_concealed.rs`), masked sensitive cards + `copy_item` / `reveal_sensitive_item`, 45s auto-clear & `"Code from {app} copied"` OTP notification, host-enforced Guest Drop Mode isolation, hardened `open_external_url` (rejecting empty-authority URLs like `http:///no-host`) & `open_file_in_folder`, locked-down Tauri v2 `AppManifest` capabilities + mobile capability + removed `tauri-plugin-fs` + IPC-only prod `csp` with dedicated `devCsp` (`freezePrototype: false` due to React 19 `PureComponent` / `qrcode` strict-mode prototype-assignment incompatibility) + Linux `WEBKIT_DISABLE_DMABUF_RENDERER=1` black-screen guard, safe save-folder validation, and 32-entry / 10-min `EchoGuard` LRU with normalized hashing & clipboard read-back suppression.
     - `P1-6`: Hidden pairing code behind reveal toggle with 10-min expiry countdown & rotation, neutral `ConnectionPath::Local` ("This device") + remote-only radar count (`0`), consistent 0-peer File Transfers & drag-drop disabling, WCAG AA `--text-muted` contrast, tilde + middle-truncated save folder label, desktop/mobile `Send` composer + mobile 0-peer hint + hover/touch `Copy` pill + 5-line clamping (`Show more`/`Show less`) + iOS `visualViewport`/safe-area support.
-- **Verification Gate Results (2026-12-10, Zero Errors / Zero Warnings):**
-  - `CARGO_TARGET_DIR=/tmp/klipdrop-cargo-target RUSTFLAGS="-D warnings" cargo test -p klipdrop-core`: Passed (`9/9` `protocol_parity`, `9/9` `transfer_disk`, `4/4` `webrtc_e2e`)
-  - `CARGO_TARGET_DIR=/tmp/klipdrop-cargo-target RUSTFLAGS="-D warnings" cargo test -p klipdrop-desktop`: Passed (`7/7` lib unit tests)
-  - `pnpm -r typecheck`: Passed (`0` TypeScript errors across all workspace projects)
+  - [x] Milestone 2 (Android Native Shell & Clipboard Engine — Slices 2A, 2B, 2C, 2D):
+    - Responsive Android WebView UI, notch/cutout/IME safe areas, landscape tab bar, Android IME Send fix, native QR barcode scanner + Android back-gesture interception.
+    - Slice 2A: `KlipDropForegroundService` (`connectedDevice`), automatic Desktop → Android clipboard write (sensitive flags + optional received-image clipboard copy via `FileProvider`).
+    - Slice 2B: Zero-Setup 1-Tap Push (`ACTION_SEND`/`SEND_MULTIPLE`, `ACTION_PROCESS_TEXT`, Quick Settings Tile, `KlipDropShareBridge`, and live background JNI `KlipDropNativeBridge`).
+    - Slice 2C: Shizuku 0-Tap Android → Desktop clipboard auto-sync (`ShizukuClipboardUserService` AIDL listener, `EXTRA_IS_SENSITIVE` filtering, `EchoGuard` remote loop prevention, graceful 1-Tap fallback, Settings toggle).
+    - Slice 2D: Android release signing (`env` / `keystore.properties`), R8/ProGuard keep rules, `0.2.0` (`versionCode = 2`) bump, and GitHub Actions `release-android` workflow job.
+- **Verification Gate Results:**
+  - `cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml`: Passed (`0` errors)
+  - `pnpm -r typecheck`: Passed (`0` errors across all workspace projects)
   - `pnpm --filter @klipdrop/web build`: Passed (`vite build` + PWA generation clean)
-  - `node apps/signaling/scripts/test-signaling.mjs`: Passed (all TURN, CORS, `resumeToken` 409, guest drop isolation, rate-limit `4029`, idle alarm `4008`, `TURN_DISABLED` checks)
-- **Open Issues / Blockers:** None (optional manual on-device OS/browser visual checks and P2 follow-ups remain in `CURRENT_TASK.md`).
-- **Next Exact Step:** Commit verified P0/P1 changes, run optional manual platform checks (KeePassXC/1Password/Bitwarden, iOS Safari safe-area keyboard check), or proceed to P2 follow-ups.
+- **Open Issues / Blockers:** Android release APK build (`tauri android build`) requires Android SDK/NDK + signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) in GitHub Actions or local `keystore.properties`.
+- **Next Exact Step:** Commit Milestone 2 changes, push `v0.2.0` tag (or run `release-desktop.yml`) to verify signed Android APK + Desktop release draft on GitHub Actions, and test signed release APK on physical Android hardware.

@@ -1,6 +1,6 @@
 [package]
 name = "klipdrop-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "KlipDrop Desktop Shell (Tauri v2)"
 edition = "2021"
 
