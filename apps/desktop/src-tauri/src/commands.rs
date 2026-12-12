@@ -16,6 +16,7 @@ use crate::state::{
     save_settings, DesktopBootstrapDto, DesktopIdentityDto, DesktopPeer, DesktopState,
     DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL,
 };
+#[cfg(desktop)]
 use crate::tray::pause_menu_label;
 
 pub fn is_allowed_external_url(raw_url: &str) -> bool {
@@ -389,6 +390,7 @@ pub async fn set_clipboard_paused(
         rt.settings.clipboard_paused = paused;
         rt.settings.clone()
     };
+    #[cfg(desktop)]
     if let Ok(guard) = state.tray_pause_item.lock() {
         if let Some(item) = guard.as_ref() {
             let _ = item.set_text(pause_menu_label(paused));
@@ -538,18 +540,30 @@ pub async fn pick_download_folder(
         rt.settings.download_dir.clone()
     };
 
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Choose KlipDrop Save Folder")
-        .set_directory(current_dir)
-        .pick_folder(move |picked| {
-            let _ = tx.send(picked.and_then(|fp| fp.into_path().ok()));
-        });
+    #[cfg(desktop)]
+    let picked = {
+        let (tx, rx) = oneshot::channel();
+        app.dialog()
+            .file()
+            .set_title("Choose KlipDrop Save Folder")
+            .set_directory(current_dir)
+            .pick_folder(move |picked| {
+                let _ = tx.send(picked.and_then(|fp| fp.into_path().ok()));
+            });
 
-    let picked = rx
-        .await
-        .map_err(|_| "folder picker canceled".to_owned())?;
+        rx.await
+            .map_err(|_| "folder picker canceled".to_owned())?
+    };
+    #[cfg(not(desktop))]
+    let picked: Option<std::path::PathBuf> = if true {
+        let _ = current_dir;
+        return Err(
+            "Custom folder picker is desktop-only; Android uses the default KlipDrop folder."
+                .to_owned(),
+        );
+    } else {
+        None
+    };
     let Some(path) = picked else {
         return Ok(None);
     };

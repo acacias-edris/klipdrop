@@ -1,5 +1,5 @@
 import * as Switch from "@radix-ui/react-switch";
-import { ArrowRight, Check, Copy, Eye, EyeOff, Link2, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { ArrowRight, Camera, Check, Copy, Eye, EyeOff, Link2, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
@@ -18,6 +18,8 @@ export interface PairDeviceModalProps {
   qrMatrix?: readonly (readonly boolean[])[];
   guestLinkUrl?: string;
   onJoinRoom?: (roomCode: string) => void;
+  onScanQr?: () => void | Promise<void>;
+  scanningQr?: boolean;
 }
 
 const QR_MATRIX: readonly string[] = [
@@ -57,6 +59,8 @@ export function PairDeviceModal({
   qrMatrix,
   guestLinkUrl,
   onJoinRoom,
+  onScanQr,
+  scanningQr = false,
 }: PairDeviceModalProps) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -140,7 +144,7 @@ export function PairDeviceModal({
       onClick={onClose}
     >
       <div
-        className="kd-shadow-floating w-full max-w-md rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5"
+        className="kd-shadow-floating max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
@@ -285,38 +289,55 @@ export function PairDeviceModal({
           {onJoinRoom ? (
             <form
               onSubmit={handleJoinSubmit}
-              className="flex w-full items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3"
+              className="flex w-full flex-col gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3"
             >
-              <label htmlFor="join-room-code" className="sr-only">
-                Enter 6-character code to join another device
-              </label>
-              <input
-                id="join-room-code"
-                type="text"
-                maxLength={7}
-                autoComplete="off"
-                spellCheck={false}
-                value={joinInput}
-                onChange={(event) => setJoinInput(event.target.value.toUpperCase())}
-                placeholder="Enter code (e.g. KLP-742)"
-                className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 font-mono-data text-[13px] tracking-[0.12em] text-[var(--text-primary)] placeholder:tracking-normal placeholder:font-sans-ui placeholder:text-[var(--text-muted)] max-md:h-11"
-              />
-              <button
-                type="submit"
-                disabled={joinInput.replace(/[^A-Za-z0-9]/g, "").length !== 6}
-                className="kd-btn-primary kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] px-3 text-[12px] font-semibold kd-transition disabled:cursor-not-allowed disabled:opacity-50 max-md:h-11"
-              >
-                <span>Join</span>
-                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              </button>
+              <div className="flex w-full items-center gap-2">
+                <label htmlFor="join-room-code" className="sr-only">
+                  Enter 6-character code to join another device
+                </label>
+                <input
+                  id="join-room-code"
+                  type="text"
+                  maxLength={7}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={joinInput}
+                  onChange={(event) => setJoinInput(event.target.value.toUpperCase())}
+                  placeholder="Enter code (e.g. KLP-742)"
+                  className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 font-mono-data text-[13px] tracking-[0.12em] text-[var(--text-primary)] placeholder:tracking-normal placeholder:font-sans-ui placeholder:text-[var(--text-muted)] max-md:h-11"
+                />
+                <button
+                  type="submit"
+                  disabled={joinInput.replace(/[^A-Za-z0-9]/g, "").length !== 6}
+                  className="kd-btn-primary kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-[8px] px-3 text-[12px] font-semibold kd-transition disabled:cursor-not-allowed disabled:opacity-50 max-md:h-11"
+                >
+                  <span>Join</span>
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </div>
+              {onScanQr ? (
+                <button
+                  type="button"
+                  disabled={scanningQr}
+                  onClick={() => void onScanQr()}
+                  className="kd-focus-ring inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Camera
+                    className="h-4 w-4 text-[var(--accent-primary)]"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span>{scanningQr ? "Scanning QR…" : "Scan QR"}</span>
+                </button>
+              ) : null}
             </form>
           ) : null}
 
           <div className="flex w-full flex-col gap-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
             <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 max-md:min-h-[44px]">
                 <ShieldAlert
-                  className="h-4 w-4 text-[var(--status-relay)]"
+                  className="h-4 w-4 shrink-0 text-[var(--status-relay)]"
                   strokeWidth={1.75}
                   aria-hidden="true"
                 />
@@ -338,7 +359,7 @@ export function PairDeviceModal({
                 checked={guestDropEnabled}
                 onCheckedChange={onToggleGuestDrop}
                 aria-label="Toggle Guest Drop Link"
-                className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition"
+                className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition max-md:before:absolute max-md:before:-inset-x-1 max-md:before:-inset-y-2.5"
                 style={{
                   borderColor: guestDropEnabled
                     ? "var(--accent-primary)"

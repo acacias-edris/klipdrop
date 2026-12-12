@@ -1,0 +1,62 @@
+[1mdiff --git a/.gitignore b/.gitignore[m
+[1mindex b52b437..193c756 100644[m
+[1m--- a/.gitignore[m
+[1m+++ b/.gitignore[m
+[36m@@ -6,7 +6,11 @@[m [mbuild/[m
+ .wrangler/[m
+ target/[m
+ apps/desktop/src-tauri/target/[m
+[31m-apps/desktop/src-tauri/gen/[m
+[32m+[m[32mapps/desktop/src-tauri/gen/schemas/[m
+[32m+[m[32mapps/desktop/src-tauri/gen/android/build/[m
+[32m+[m[32mapps/desktop/src-tauri/gen/android/app/build/[m
+[32m+[m[32mapps/desktop/src-tauri/gen/android/.gradle/[m
+[32m+[m[32mapps/desktop/src-tauri/gen/android/local.properties[m
+ [m
+ # Environment & Secrets (NEVER COMMIT)[m
+ .env[m
+[1mdiff --git a/apps/desktop/src-tauri/tauri.conf.json b/apps/desktop/src-tauri/tauri.conf.json[m
+[1mindex 1d1c2f0..5f94412 100644[m
+[1m--- a/apps/desktop/src-tauri/tauri.conf.json[m
+[1m+++ b/apps/desktop/src-tauri/tauri.conf.json[m
+[36m@@ -2,7 +2,7 @@[m
+   "$schema": "https://schema.tauri.app/config/2",[m
+   "productName": "KlipDrop",[m
+   "version": "0.1.0",[m
+[31m-  "identifier": "com.klipdrop.desktop",[m
+[32m+[m[32m  "identifier": "com.klipdrop.app",[m
+   "build": {[m
+     "beforeDevCommand": "pnpm --filter @klipdrop/web dev",[m
+     "devUrl": "http://localhost:5173",[m
+[1mdiff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts[m
+[1mindex e5a4d97..26f4e54 100644[m
+[1m--- a/apps/web/vite.config.ts[m
+[1m+++ b/apps/web/vite.config.ts[m
+[36m@@ -5,6 +5,7 @@[m [mimport tailwindcss from "@tailwindcss/vite";[m
+ import { VitePWA } from "vite-plugin-pwa";[m
+ [m
+ const isNode18 = process.versions.node.startsWith("18.");[m
+[32m+[m[32mconst host = process.env.TAURI_DEV_HOST;[m
+ [m
+ // Node 18 compatibility for workbox-build -> serialize-javascript@7.x[m
+ if (typeof globalThis.crypto === "undefined") {[m
+[36m@@ -12,6 +13,19 @@[m [mif (typeof globalThis.crypto === "undefined") {[m
+ }[m
+ [m
+ export default defineConfig({[m
+[32m+[m[32m  clearScreen: false,[m
+[32m+[m[32m  server: {[m
+[32m+[m[32m    port: 5173,[m
+[32m+[m[32m    strictPort: true,[m
+[32m+[m[32m    host: host || false,[m
+[32m+[m[32m    hmr: host[m
+[32m+[m[32m      ? {[m
+[32m+[m[32m          protocol: "ws",[m
+[32m+[m[32m          host,[m
+[32m+[m[32m          port: 5173,[m
+[32m+[m[32m        }[m
+[32m+[m[32m      : undefined,[m
+[32m+[m[32m  },[m
+   plugins: [[m
+     react(),[m
+     tailwindcss(),[m

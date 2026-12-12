@@ -5,6 +5,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 
 const isNode18 = process.versions.node.startsWith("18.");
+const host = process.env.TAURI_DEV_HOST;
 
 // Node 18 compatibility for workbox-build -> serialize-javascript@7.x
 if (typeof globalThis.crypto === "undefined") {
@@ -12,6 +13,19 @@ if (typeof globalThis.crypto === "undefined") {
 }
 
 export default defineConfig({
+  clearScreen: false,
+  server: {
+    port: 5173,
+    strictPort: true,
+    host: host || false,
+    hmr: host
+      ? {
+          protocol: "ws",
+          host,
+          port: 5173,
+        }
+      : undefined,
+  },
   plugins: [
     react(),
     tailwindcss(),

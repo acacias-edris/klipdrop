@@ -22,15 +22,17 @@ export function TargetDeviceSelect({
   }
 
   return (
-    <div className="flex select-none items-center gap-2">
-      <span className="text-[12px] text-[var(--text-secondary)]">Target:</span>
+    <div className="flex min-w-0 select-none items-center gap-2">
+      <span className="shrink-0 text-[12px] text-[var(--text-secondary)]">Target:</span>
       <Select.Root value={value} onValueChange={onValueChange}>
         <Select.Trigger
           aria-label="Select target device"
-          className="kd-focus-ring inline-flex h-8 cursor-pointer items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] max-md:h-11"
+          className="kd-focus-ring inline-flex h-8 min-w-0 max-w-[175px] cursor-pointer items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] sm:max-w-[240px] max-md:h-11"
         >
-          <Select.Value placeholder="Choose device" />
-          <Select.Icon>
+          <span className="min-w-0 truncate">
+            <Select.Value placeholder="Choose device" />
+          </span>
+          <Select.Icon className="shrink-0">
             <ChevronDown
               className="h-3.5 w-3.5 text-[var(--text-secondary)]"
               strokeWidth={1.75}
@@ -50,7 +52,7 @@ export function TargetDeviceSelect({
                 <Select.Item
                   key={device.id}
                   value={device.id}
-                  className="relative flex cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] outline-none kd-transition data-[highlighted]:bg-[var(--bg-surface)]"
+                  className="relative flex cursor-pointer items-center justify-between gap-3 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] outline-none kd-transition data-[highlighted]:bg-[var(--bg-surface)] max-md:min-h-[44px]"
                 >
                   <Select.ItemText>{device.name}</Select.ItemText>
                   <Select.ItemIndicator>

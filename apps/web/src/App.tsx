@@ -1,14 +1,13 @@
+import { formatRoomCode } from "@klipdrop/protocol";
 import {
   ArrowLeftRight,
   Clipboard,
   FileUp,
   Inbox,
   Radar,
-  Send,
   ShieldAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
 import { Toaster, toast } from "sonner";
 import {
   ClipboardCard,
@@ -18,11 +17,22 @@ import {
 } from "@klipdrop/ui";
 import type { PeerDevice } from "@klipdrop/ui";
 import { RelayPolicyBar } from "./components/RelayPolicyBar";
+import { ScratchpadComposer } from "./components/ScratchpadComposer";
 import { TargetDeviceSelect } from "./components/TargetDeviceSelect";
 import { TopStatusBar } from "./components/TopStatusBar";
 import { TransferDropzone } from "./components/TransferDropzone";
 import { useKlipDropEngine } from "./hooks/useKlipDropEngine";
+import {
+  cancelBarcodeScan,
+  parseScannedPairingPayload,
+} from "./services/qr-scanner";
 import { formatBytes } from "./services/transfer-engine";
+
+declare global {
+  interface Window {
+    __klipdropHandleBack?: () => boolean;
+  }
+}
 
 type MobileTab = "radar" | "scratchpad" | "transfers";
 
@@ -45,6 +55,7 @@ export default function App() {
   const engine = useKlipDropEngine(clipboardPaused, setClipboardPaused);
   const {
     isDesktop,
+    isAndroid,
     demoMode,
     guestModeActive,
     pairingCode,
@@ -91,7 +102,35 @@ export default function App() {
   );
   const [windowDragging, setWindowDragging] = useState(false);
   const [keyboardOffset, setKeyboardOffset] = useState(0);
+  const [scanningQr, setScanningQr] = useState(false);
   const dragDepthRef = useRef(0);
+  const isScanningRef = useRef(false);
+  const pairModalOpenRef = useRef(pairModalOpen);
+  pairModalOpenRef.current = pairModalOpen;
+
+  useEffect(() => {
+    window.__klipdropHandleBack = () => {
+      if (isScanningRef.current) {
+        isScanningRef.current = false;
+        void cancelBarcodeScan();
+        return true;
+      }
+      if (pairModalOpenRef.current) {
+        setPairModalOpen(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.__klipdropHandleBack;
+    };
+  }, []);
+
+  const isMobileTauri =
+    isDesktop &&
+    (isAndroid ||
+      (typeof navigator !== "undefined" &&
+        /iPhone|iPad|iPod/i.test(navigator.userAgent)));
 
   useEffect(() => {
     const vv = window.visualViewport;
@@ -239,29 +278,19 @@ export default function App() {
     toast(`Target set to ${device.name}`);
   };
 
-  const handlePushClip = (event: FormEvent) => {
-    event.preventDefault();
-    if (remoteDevices.length === 0) return;
-    if (pushTextClip(draftClip)) {
-      setDraftClip("");
-      toast("Sent clipboard item");
-    }
-  };
-
-  const handleQuickPushMobile = async () => {
-    if (clipboardPaused) {
-      toast("Clipboard sync is paused");
-      return;
-    }
-
-    if (draftClip.trim()) {
-      if (pushTextClip(draftClip)) {
-        setDraftClip("");
+  const handleSendClipText = useCallback(
+    (text: string): boolean => {
+      if (remoteDevices.length === 0) return false;
+      if (pushTextClip(text)) {
         toast("Sent clipboard item");
+        return true;
       }
-      return;
-    }
+      return false;
+    },
+    [pushTextClip, remoteDevices.length]
+  );
 
+  const handleQuickPushEmptyMobile = useCallback(async () => {
     try {
       const text = await navigator.clipboard?.readText();
       if (text && text.trim()) {
@@ -275,10 +304,62 @@ export default function App() {
     }
 
     toast("Enter or paste text to send");
-  };
+  }, [pushTextClip]);
+
+  const handleScanQr = useCallback(async () => {
+    if (!isMobileTauri || scanningQr) return;
+    setScanningQr(true);
+    try {
+      const { checkPermissions, requestPermissions, scan, Format } = await import(
+        "@tauri-apps/plugin-barcode-scanner"
+      );
+
+      let permission = await checkPermissions();
+      if (permission !== "granted") {
+        permission = await requestPermissions();
+      }
+      if (permission !== "granted") {
+        toast.error(
+          "Camera permission denied. Enable camera access in Settings to scan QR codes."
+        );
+        return;
+      }
+
+      isScanningRef.current = true;
+      const result = await scan({
+        windowed: false,
+        formats: [Format.QRCode],
+      });
+
+      const parsed = parseScannedPairingPayload(result.content ?? "");
+      if (!parsed) {
+        toast.error("QR code does not contain a valid KlipDrop room code");
+        return;
+      }
+
+      const { roomCode: scannedRoom, fp, guest } = parsed;
+      if (handleJoinRoom(scannedRoom, { guest, fp, silent: true })) {
+        setPairModalOpen(false);
+        toast.success(
+          guest
+            ? `Joined guest room ${formatRoomCode(scannedRoom)}`
+            : `Joined room ${formatRoomCode(scannedRoom)}`
+        );
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!isScanningRef.current || /cancel/i.test(message)) {
+        return;
+      }
+      toast.error(`QR scan failed: ${message}`);
+    } finally {
+      isScanningRef.current = false;
+      setScanningQr(false);
+    }
+  }, [handleJoinRoom, isMobileTauri, scanningQr]);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <a
         href="#main-workspace"
         className="kd-focus-ring sr-only fixed top-2 left-2 z-50 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] focus:not-sr-only"
@@ -303,13 +384,13 @@ export default function App() {
         onOpenPairModal={() => setPairModalOpen(true)}
       />
 
-      <div className="flex flex-1 flex-col pb-[calc(124px_+_env(safe-area-inset-bottom))] md:pb-0 lg:grid lg:grid-cols-[260px_minmax(0,1fr)_minmax(360px,420px)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden lg:grid lg:grid-cols-[260px_minmax(0,1fr)_minmax(360px,420px)] lg:overflow-hidden">
         {/* Desktop (>=1024px) 260px Device Radar Sidebar & Mobile Radar Tab */}
         <aside
           aria-label="Device Radar"
           className={`${
             mobileTab === "radar" ? "flex" : "hidden"
-          } select-none flex-col border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 md:flex md:border-b lg:border-r lg:border-b-0`}
+          } min-h-0 flex-1 select-none flex-col overflow-x-hidden overflow-y-auto border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 lg:flex lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0`}
         >
           <div className="mb-2 flex h-8 items-center justify-between">
             <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
@@ -343,7 +424,12 @@ export default function App() {
                   Waiting for peers
                 </p>
                 <p className="text-[12px] text-[var(--text-secondary)]">
-                  Click Pair Device (+) to reveal a temporary pairing code.
+                  <span className="lg:hidden">
+                    Tap + to reveal a temporary pairing code.
+                  </span>
+                  <span className="hidden lg:inline">
+                    Click Pair Device (+) to reveal a temporary pairing code.
+                  </span>
                 </p>
               </div>
             ) : null}
@@ -357,7 +443,7 @@ export default function App() {
             aria-label="Live Scratchpad"
             className={`${
               mobileTab === "scratchpad" ? "flex" : "hidden"
-            } min-w-0 flex-col border-[var(--border-subtle)] p-4 md:flex md:border-b lg:border-r lg:border-b-0`}
+            } min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto border-[var(--border-subtle)] p-4 lg:flex lg:min-h-0 lg:overflow-y-auto lg:border-r lg:border-b-0`}
           >
             <div className="mb-2 flex h-8 select-none items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -378,12 +464,14 @@ export default function App() {
                 ) : null}
               </div>
 
-              <span className="hidden items-center gap-1.5 text-[12px] text-[var(--text-secondary)] lg:inline-flex">
-                <kbd className="inline-flex h-5 items-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 font-mono-data text-[12px] text-[var(--text-muted)]">
-                  C
-                </kbd>
-                <span>Copy latest</span>
-              </span>
+              {!isAndroid ? (
+                <span className="hidden items-center gap-1.5 text-[12px] text-[var(--text-secondary)] lg:inline-flex [@media(pointer:coarse)]:hidden">
+                  <kbd className="inline-flex h-5 items-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 font-mono-data text-[12px] text-[var(--text-muted)]">
+                    C
+                  </kbd>
+                  <span>Copy latest</span>
+                </span>
+              ) : null}
             </div>
 
             {guestModeActive ? (
@@ -402,33 +490,15 @@ export default function App() {
               </div>
             ) : (
               <div className="flex flex-col gap-3">
-                <form
-                  onSubmit={handlePushClip}
-                  className="hidden items-stretch gap-2 md:flex"
-                >
-                  <label htmlFor="desktop-clip-input" className="sr-only">
-                    Send text, URL, or code to room devices
-                  </label>
-                  <input
-                    id="desktop-clip-input"
-                    name="clipText"
-                    type="text"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={draftClip}
-                    onChange={(event) => setDraftClip(event.target.value)}
-                    placeholder="Paste text, URL, or code…"
-                    className="kd-focus-ring h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={remoteDevices.length === 0}
-                    className="kd-focus-ring inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] font-semibold text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>Send</span>
-                  </button>
-                </form>
+                <ScratchpadComposer
+                  variant="desktop"
+                  value={draftClip}
+                  onChange={setDraftClip}
+                  onSubmitText={handleSendClipText}
+                  disabled={remoteDevices.length === 0}
+                  clipboardPaused={clipboardPaused}
+                  onPausedBlocked={() => toast("Clipboard sync is paused")}
+                />
 
                 {clips.length === 0 ? (
                   <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">
@@ -441,10 +511,10 @@ export default function App() {
                       Scratchpad is empty
                     </p>
                     <p className="text-[12px] text-[var(--text-secondary)]">
-                      <span className="md:hidden">
-                        Copy text on any paired device, or use the box below to send.
+                      <span className="lg:hidden">
+                        Copy text on any paired device, or use the composer below to send.
                       </span>
-                      <span className="hidden md:inline">
+                      <span className="hidden lg:inline">
                         Copy text on any paired device, push above, or paste a screenshot.
                       </span>
                     </p>
@@ -476,10 +546,10 @@ export default function App() {
             aria-label="File Transfers"
             className={`${
               mobileTab === "transfers" ? "flex" : "hidden"
-            } min-w-0 flex-col p-4 md:flex`}
+            } min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto p-4 lg:flex lg:min-h-0 lg:overflow-y-auto`}
           >
             <div className="mb-2 flex h-8 select-none items-center justify-between gap-2">
-              <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              <h2 className="shrink-0 text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                 File Transfers
               </h2>
               <TargetDeviceSelect
@@ -493,6 +563,7 @@ export default function App() {
               <TransferDropzone
                 targetDeviceName={targetDevice?.name ?? "Paired Device"}
                 disabled={remoteDevices.length === 0}
+                isAndroid={isAndroid}
                 onFilesSelected={handleFilesSelected}
                 onPickFiles={
                   isDesktop ? () => handlePickFiles(targetDevice) : undefined
@@ -502,9 +573,9 @@ export default function App() {
               {pendingOffers.map((offer) => (
                 <div
                   key={`${offer.peerId}-${offer.transferId}`}
-                  className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 select-none"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 select-none"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-[140px] flex-1">
                     <p className="truncate text-[14px] font-medium text-[var(--text-primary)]">
                       {offer.relPath}
                     </p>
@@ -516,14 +587,14 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleRespondFileOffer(offer, false)}
-                      className="kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      className="kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] max-md:min-h-[44px]"
                     >
                       Decline
                     </button>
                     <button
                       type="button"
                       onClick={() => handleRespondFileOffer(offer, true)}
-                      className="kd-btn-primary kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] px-3 text-[12px] font-semibold kd-transition hover:opacity-90"
+                      className="kd-btn-primary kd-focus-ring inline-flex h-8 cursor-pointer items-center rounded-[8px] px-3 text-[12px] font-semibold kd-transition hover:opacity-90 max-md:min-h-[44px]"
                     >
                       Accept
                     </button>
@@ -559,7 +630,7 @@ export default function App() {
                   canPickDirectory={canPickDirectory}
                   onPickSaveDirectory={() => void handlePickSaveDirectory()}
                   onOpenSaveFolder={
-                    isDesktop ? () => handleOpenSaveFolder() : undefined
+                    isDesktop && !isAndroid ? () => handleOpenSaveFolder() : undefined
                   }
                 />
               ) : null}
@@ -576,7 +647,18 @@ export default function App() {
                   </p>
                   {remoteDevices.length > 0 ? (
                     <p className="text-[12px] text-[var(--text-secondary)]">
-                      Drop files anywhere in this window to start streaming.
+                      {isAndroid ? (
+                        "Tap the upload card above to pick files and start streaming."
+                      ) : (
+                        <>
+                          <span className="lg:hidden">
+                            Tap the upload card above to pick files and start streaming.
+                          </span>
+                          <span className="hidden lg:inline">
+                            Drop files anywhere in this window to start streaming.
+                          </span>
+                        </>
+                      )}
                     </p>
                   ) : null}
                 </div>
@@ -590,7 +672,7 @@ export default function App() {
                       onCancel={handleCancelTransfer}
                       onResend={handleResendTransfer}
                       onOpenInFolder={
-                        isDesktop ? handleOpenFileInFolder : undefined
+                        isDesktop && !isAndroid ? handleOpenFileInFolder : undefined
                       }
                     />
                   ))}
@@ -603,53 +685,24 @@ export default function App() {
 
       {/* Mobile (<768px): Sticky quick-send bar */}
       {!guestModeActive ? (
-        <div
-          className="fixed inset-x-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 md:hidden"
-          style={{
-            bottom:
-              keyboardOffset > 0
-                ? `${keyboardOffset}px`
-                : "calc(60px + env(safe-area-inset-bottom))",
-          }}
-        >
-          {remoteDevices.length === 0 ? (
-            <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              0 devices · Tap + to pair
-            </p>
-          ) : null}
-          <div className="flex items-center gap-2">
-            <label htmlFor="mobile-clip-input" className="sr-only">
-              Paste text, URL, or code
-            </label>
-            <input
-              id="mobile-clip-input"
-              name="mobileClipText"
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              value={draftClip}
-              onChange={(event) => setDraftClip(event.target.value)}
-              placeholder="Paste text, URL, or code…"
-              className="kd-focus-ring h-11 min-w-0 flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-base text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-            />
-            <button
-              type="button"
-              disabled={remoteDevices.length === 0}
-              onClick={() => void handleQuickPushMobile()}
-              aria-label="Send clipboard"
-              className="kd-btn-primary kd-focus-ring inline-flex h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-semibold kd-transition disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>Send</span>
-            </button>
-          </div>
-        </div>
+        <ScratchpadComposer
+          variant="mobile"
+          value={draftClip}
+          onChange={setDraftClip}
+          onSubmitText={handleSendClipText}
+          onEmptySubmit={handleQuickPushEmptyMobile}
+          disabled={remoteDevices.length === 0}
+          clipboardPaused={clipboardPaused}
+          onPausedBlocked={() => toast("Clipboard sync is paused")}
+          remoteDeviceCount={remoteDevices.length}
+          keyboardOffset={keyboardOffset}
+        />
       ) : null}
 
-      {/* Mobile (<768px): Clean 60px bottom navigation with safe-area inset */}
+      {/* Mobile (<1024px): Clean 60px portrait / 48px landscape bottom navigation with safe-area inset */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-30 box-content grid h-[60px] select-none grid-cols-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-[env(safe-area-inset-bottom)] md:hidden"
+        className="box-content grid h-[60px] shrink-0 select-none grid-cols-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-[env(safe-area-inset-bottom)] lg:hidden [@media(max-height:500px)]:h-12"
       >
         {(
           [
@@ -714,6 +767,8 @@ export default function App() {
         guestDropEnabled={guestDropEnabled}
         onToggleGuestDrop={handleToggleGuestDrop}
         onJoinRoom={demoMode ? undefined : handleJoinRoom}
+        onScanQr={!demoMode && isMobileTauri ? handleScanQr : undefined}
+        scanningQr={scanningQr}
         onClose={() => setPairModalOpen(false)}
         onCopyCode={(code) => toast(`Copied code ${code}`)}
         onCopyGuestLink={() => toast("Copied Guest Drop Link")}

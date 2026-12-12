@@ -19,9 +19,9 @@ export function TopStatusBar({
   onOpenPairModal,
 }: TopStatusBarProps) {
   return (
-    <header className="sticky top-0 z-30 flex h-14 shrink-0 select-none items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <div className="flex items-center gap-2">
+    <header className="sticky top-0 z-30 flex h-14 shrink-0 select-none items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 sm:px-4">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+        <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
             <Radio
               className="h-4 w-4 text-[var(--accent-primary)]"
@@ -31,7 +31,7 @@ export function TopStatusBar({
           </div>
           <h1
             translate="no"
-            className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]"
+            className="truncate text-[16px] font-semibold tracking-tight text-[var(--text-primary)]"
           >
             KlipDrop
           </h1>
@@ -48,8 +48,8 @@ export function TopStatusBar({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
-        <div className="flex h-11 min-w-11 shrink-0 items-center gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 md:h-9">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex h-11 min-w-11 shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 sm:gap-2 sm:px-2.5 md:h-9">
           <Switch.Root
             id="clipboard-sync-switch"
             checked={!clipboardPaused}
@@ -57,7 +57,7 @@ export function TopStatusBar({
             aria-label={
               clipboardPaused ? "Resume clipboard sync" : "Pause clipboard sync"
             }
-            className="kd-focus-ring relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition"
+            className="kd-focus-ring relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition max-md:before:absolute max-md:before:-inset-x-1 max-md:before:-inset-y-3"
             style={{
               borderColor: clipboardPaused
                 ? "var(--status-relay)"
@@ -81,7 +81,7 @@ export function TopStatusBar({
           </Switch.Root>
           <label
             htmlFor="clipboard-sync-switch"
-            className="cursor-pointer text-[12px] font-medium"
+            className="inline-flex h-full cursor-pointer items-center text-[12px] font-medium"
             style={{
               color: clipboardPaused
                 ? "var(--status-relay)"

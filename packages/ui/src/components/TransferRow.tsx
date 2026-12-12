@@ -76,8 +76,8 @@ export function TransferRow({
         </div>
 
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex items-center justify-between gap-2">
-            <p className="min-w-0 flex-1 truncate text-[14px] font-medium text-[var(--text-primary)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="min-w-[120px] flex-1 truncate text-[14px] font-medium text-[var(--text-primary)]">
               {transfer.filename}
             </p>
 
@@ -88,7 +88,7 @@ export function TransferRow({
                     <button
                       type="button"
                       onClick={() => onResend(transfer.id)}
-                      className="kd-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] sm:hidden sm:group-hover:inline-flex sm:group-focus-within:inline-flex max-md:min-h-[44px]"
+                      className="kd-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[12px] font-medium text-[var(--text-primary)] kd-transition hover:border-[var(--border-strong)] sm:hidden sm:group-hover:inline-flex sm:group-focus-within:inline-flex [@media(pointer:coarse)]:inline-flex [@media(hover:none)]:inline-flex max-md:min-h-[44px]"
                     >
                       <RotateCcw
                         className="h-3 w-3"

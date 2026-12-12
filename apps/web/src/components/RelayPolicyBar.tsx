@@ -44,7 +44,7 @@ export function RelayPolicyBar({
 }: RelayPolicyBarProps) {
   return (
     <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 select-none">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 max-md:min-h-[44px]">
         <div className="min-w-0">
           <label
             htmlFor="direct-large-files-switch"
@@ -62,7 +62,7 @@ export function RelayPolicyBar({
           checked={directOnlyLargeFiles}
           onCheckedChange={onToggleDirectOnly}
           aria-label="Direct or LAN only for large files over 25 MB"
-          className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition"
+          className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition max-md:before:absolute max-md:before:-inset-x-1 max-md:before:-inset-y-2.5"
           style={{
             borderColor: directOnlyLargeFiles
               ? "var(--accent-primary)"
@@ -87,7 +87,7 @@ export function RelayPolicyBar({
       </div>
 
       {canPickDirectory ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+        <div className="hidden flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 lg:flex">
           <span
             className="min-w-0 flex-1 truncate font-mono-data text-[12px] text-[var(--text-secondary)]"
             title={saveDirName ?? undefined}

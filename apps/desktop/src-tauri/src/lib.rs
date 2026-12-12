@@ -4,6 +4,7 @@ pub mod clipboard_sync;
 pub mod commands;
 pub mod events;
 pub mod state;
+#[cfg(desktop)]
 pub mod tray;
 
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use crate::events::spawn_core_event_bridge;
 use crate::state::{
     default_klipdrop_download_dir, detect_hostname, load_settings, DesktopState, RuntimeSnapshot,
 };
+#[cfg(desktop)]
 use crate::tray::setup_tray;
 
 const fn current_peer_os() -> PeerOs {
@@ -35,7 +37,16 @@ const fn current_peer_os() -> PeerOs {
     {
         PeerOs::Linux
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        PeerOs::Android
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         PeerOs::Linux
     }
@@ -43,11 +54,19 @@ const fn current_peer_os() -> PeerOs {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+
+    #[cfg(mobile)]
+    {
+        builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    }
+
+    builder
         .setup(|app| {
             let app_handle = app.handle().clone();
             let data_dir = app
@@ -93,6 +112,7 @@ pub fn run() {
             let _notif_backend = TauriNotificationBackend::new(app_handle.clone());
 
             let initial_room = generate_room_code();
+            #[cfg(desktop)]
             let pause_item = setup_tray(app, settings.clipboard_paused)?;
 
             let event_rx = engine_handle.subscribe();
@@ -109,12 +129,14 @@ pub fn run() {
                 cmd_tx: cmd_tx.clone(),
                 clipboard_sync: clipboard_sync.clone(),
                 runtime: RwLock::new(RuntimeSnapshot::new(initial_room, settings)),
+                #[cfg(desktop)]
                 tray_pause_item: std::sync::Mutex::new(Some(pause_item)),
             };
             drop(engine_handle);
 
             app.manage(desktop_state);
 
+            #[cfg(desktop)]
             clipboard_sync
                 .clone()
                 .spawn_poller(app_handle.clone(), cmd_tx, identity.device_name);

@@ -9,7 +9,9 @@ use klipdrop_core::protocol::{
 };
 use klipdrop_core::CoreCommand;
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
 use tauri::menu::MenuItem;
+#[cfg(desktop)]
 use tauri::Wry;
 use tokio::sync::{mpsc, RwLock};
 
@@ -153,6 +155,7 @@ pub struct DesktopState {
     pub cmd_tx: mpsc::Sender<CoreCommand>,
     pub clipboard_sync: Arc<ClipboardSyncController>,
     pub runtime: RwLock<RuntimeSnapshot>,
+    #[cfg(desktop)]
     pub tray_pause_item: std::sync::Mutex<Option<MenuItem<Wry>>>,
 }
 
@@ -298,7 +301,9 @@ pub fn default_klipdrop_download_dir() -> PathBuf {
 pub async fn detect_hostname(os: PeerOs) -> String {
     if let Ok(name) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
         let trimmed = name.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty()
+            && !(os == PeerOs::Android && trimmed.eq_ignore_ascii_case("localhost"))
+        {
             return trimmed.to_owned();
         }
     }
@@ -312,6 +317,7 @@ pub async fn detect_hostname(os: PeerOs) -> String {
         PeerOs::Windows => "Windows-Desktop".to_owned(),
         PeerOs::Macos => "Mac-Desktop".to_owned(),
         PeerOs::Linux => "Linux-Desktop".to_owned(),
+        PeerOs::Android => "Android-Phone".to_owned(),
         _ => "KlipDrop-Desktop".to_owned(),
     }
 }

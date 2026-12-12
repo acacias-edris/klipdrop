@@ -5,6 +5,7 @@ import type { ChangeEvent, DragEvent } from "react";
 export interface TransferDropzoneProps {
   targetDeviceName: string;
   disabled?: boolean;
+  isAndroid?: boolean;
   onFilesSelected: (files: File[]) => void;
   onPickFiles?: () => void;
 }
@@ -12,11 +13,19 @@ export interface TransferDropzoneProps {
 export function TransferDropzone({
   targetDeviceName,
   disabled = false,
+  isAndroid = false,
   onFilesSelected,
   onPickFiles,
 }: TransferDropzoneProps) {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const tapLabel = disabled
+    ? "Pair a device, then tap to pick files"
+    : `Tap to pick files to send to ${targetDeviceName}`;
+  const dropLabel = disabled
+    ? "Pair a device, then drop files here"
+    : `Drop files or folders to send to ${targetDeviceName}`;
 
   const handleDragOver = (event: DragEvent<HTMLButtonElement>) => {
     event.preventDefault();
@@ -92,9 +101,14 @@ export function TransferDropzone({
         </span>
         <span>
           <span className="block text-[14px] font-medium text-[var(--text-primary)]">
-            {disabled
-              ? "Pair a device, then drop files here"
-              : `Drop files or folders to send to ${targetDeviceName}`}
+            {isAndroid ? (
+              tapLabel
+            ) : (
+              <>
+                <span className="lg:hidden">{tapLabel}</span>
+                <span className="hidden lg:inline">{dropLabel}</span>
+              </>
+            )}
           </span>
           <span className="block text-[12px] text-[var(--text-secondary)]">
             Direct P2P stream · 64&nbsp;KiB chunks · SHA-256 deduplication

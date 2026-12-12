@@ -105,6 +105,7 @@ export function useKlipDropEngine(
   const isDesktop = isTauriRuntime();
 
   const [roomCode, setRoomCode] = useState(initial.initialRoom);
+  const [joinedAsGuest, setJoinedAsGuest] = useState(guestParam);
   const [guestModeActive, setGuestModeActive] = useState(guestParam);
   const [guestDropEnabled, setGuestDropEnabled] = useState(false);
   const [localPublicKey, setLocalPublicKey] = useState("");
@@ -290,10 +291,10 @@ export function useKlipDropEngine(
       }
 
       transportRef.current = adapter;
-      if (!guestParam && hostGuestDropRef.current) {
+      if (!joinedAsGuest && hostGuestDropRef.current) {
         await adapter.setHostGuestDropEnabled(true);
       }
-      await adapter.start(roomCode, guestParam);
+      await adapter.start(roomCode, joinedAsGuest);
     };
 
     void boot().catch((err) => {
@@ -308,7 +309,7 @@ export function useKlipDropEngine(
       transportRef.current = null;
       void current?.disconnect();
     };
-  }, [demoMode, guestParam, roomCode]);
+  }, [demoMode, joinedAsGuest, roomCode]);
 
   const rotatePairingCode = useCallback(() => {
     if (demoMode || guestModeActive) return;
@@ -332,16 +333,36 @@ export function useKlipDropEngine(
     [demoMode, guestModeActive]
   );
 
-  const handleJoinRoom = useCallback((nextCode: string) => {
-    const clean = normalizeRoomCode(nextCode);
-    if (!isValidRoomCode(clean)) {
-      toast("Enter a valid 6-character pairing code");
-      return;
-    }
-    persistActiveRoom(clean);
-    setRoomCode(clean);
-    toast(`Joining room ${formatRoomCode(clean)}…`);
-  }, []);
+  const handleJoinRoom = useCallback(
+    (nextCode: string, options?: { guest?: boolean; fp?: string; silent?: boolean }) => {
+      const clean = normalizeRoomCode(nextCode);
+      if (!isValidRoomCode(clean)) {
+        toast("Enter a valid 6-character pairing code");
+        return false;
+      }
+      const nextGuest = Boolean(options?.guest);
+      setJoinedAsGuest(nextGuest);
+      setGuestModeActive(nextGuest);
+      if (nextGuest) {
+        setClips([]);
+      }
+      if (options?.fp) {
+        // Optional peer fingerprint hint parsed from pairing QR URL
+        lastTargetPeerIdRef.current = "";
+      }
+      persistActiveRoom(clean);
+      setRoomCode(clean);
+      if (!options?.silent) {
+        toast(
+          nextGuest
+            ? `Joining guest room ${formatRoomCode(clean)}…`
+            : `Joining room ${formatRoomCode(clean)}…`
+        );
+      }
+      return true;
+    },
+    []
+  );
 
   const handleToggleTrust = useCallback(
     (deviceId: string) => {
@@ -576,9 +597,15 @@ export function useKlipDropEngine(
     );
   }, []);
 
+  const localOs = devices.find((d) => d.isThisDevice)?.os;
+  const isAndroid =
+    localOs === "android" ||
+    (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
+
   const canPickDirectory =
-    isDesktop ||
-    (typeof window !== "undefined" && "showDirectoryPicker" in window);
+    !isAndroid &&
+    (isDesktop ||
+      (typeof window !== "undefined" && "showDirectoryPicker" in window));
 
   const handlePickSaveDirectory = useCallback(async () => {
     const picked = await transportRef.current?.pickSaveDirectory();
@@ -664,6 +691,7 @@ export function useKlipDropEngine(
 
   return {
     isDesktop,
+    isAndroid,
     demoMode,
     guestModeActive,
     roomCode,

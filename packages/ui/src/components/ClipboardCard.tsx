@@ -214,7 +214,7 @@ export function ClipboardCard({
             </span>
           ) : (
             <div className="flex h-6 items-center gap-2">
-              <span className="inline-flex h-5 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+              <span className="inline-flex h-5 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 [@media(hover:none)]:opacity-100">
                 Copy
               </span>
               <span className="text-[12px] text-[var(--text-secondary)]">
@@ -239,7 +239,7 @@ export function ClipboardCard({
                 type="button"
                 onClick={(event) => void handleToggleReveal(event)}
                 aria-label={revealedText !== null ? "Hide sensitive text" : "Reveal sensitive text"}
-                className="kd-focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                className="kd-focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] kd-transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] max-md:h-11 max-md:w-11"
               >
                 {revealedText !== null ? (
                   <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -345,7 +345,7 @@ export function ClipboardCard({
                 event.stopPropagation();
                 setExpanded((prev) => !prev);
               }}
-              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
+              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer items-center text-[12px] font-medium text-[var(--accent-primary)] hover:underline max-md:min-h-[44px]"
             >
               {expanded ? "Show less" : "Show more"}
             </button>
@@ -367,7 +367,7 @@ export function ClipboardCard({
                 event.stopPropagation();
                 setExpanded((prev) => !prev);
               }}
-              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
+              className="kd-focus-ring mt-1.5 inline-flex cursor-pointer items-center text-[12px] font-medium text-[var(--accent-primary)] hover:underline max-md:min-h-[44px]"
             >
               {expanded ? "Show less" : "Show more"}
             </button>
