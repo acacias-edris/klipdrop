@@ -26,8 +26,13 @@ import { useKlipDropEngine } from "./hooks/useKlipDropEngine";
 import {
   base64PngToImageFile,
   consumePendingAndroidShares,
+  getAndroidShizukuStatus,
   parseAndroidSharePayload,
+  parseShizukuStatus,
+  requestAndroidShizukuPermission,
+  setAndroidShizukuAutoSync,
   type AndroidSharePayload,
+  type ShizukuStatus,
 } from "./services/android-share";
 import {
   cancelBarcodeScan,
@@ -114,6 +119,9 @@ export default function App() {
   const [windowDragging, setWindowDragging] = useState(false);
   const [keyboardOffset, setKeyboardOffset] = useState(0);
   const [scanningQr, setScanningQr] = useState(false);
+  const [shizukuStatus, setShizukuStatus] = useState<ShizukuStatus | null>(() =>
+    getAndroidShizukuStatus()
+  );
   const dragDepthRef = useRef(0);
   const isScanningRef = useRef(false);
   const pairModalOpenRef = useRef(pairModalOpen);
@@ -234,6 +242,38 @@ export default function App() {
     },
     [dispatchAndroidShare]
   );
+
+  useEffect(() => {
+    if (!isDesktop || !isAndroid || demoMode) return;
+    const refreshStatus = () => {
+      setShizukuStatus(getAndroidShizukuStatus());
+    };
+    refreshStatus();
+    window.__klipdropOnShizukuStatusChanged = (raw: unknown) => {
+      const parsed = parseShizukuStatus(raw);
+      if (parsed) setShizukuStatus(parsed);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshStatus();
+      }
+    };
+    window.addEventListener("focus", refreshStatus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      delete window.__klipdropOnShizukuStatusChanged;
+      window.removeEventListener("focus", refreshStatus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [demoMode, isAndroid, isDesktop]);
+
+  const handleToggleShizukuAutoSync = useCallback((checked: boolean) => {
+    setAndroidShizukuAutoSync(checked);
+    const updated = getAndroidShizukuStatus();
+    if (updated) {
+      setShizukuStatus(updated);
+    }
+  }, []);
 
   useEffect(() => {
     if (!isDesktop || !isAndroid) return;
@@ -595,46 +635,173 @@ export default function App() {
                 />
 
                 {isDesktop && isAndroid && !demoMode ? (
-                  <div className="flex min-h-[44px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 select-none">
-                    <div className="min-w-0">
-                      <label
-                        htmlFor="copy-received-images-switch"
-                        className="block cursor-pointer text-[12px] font-medium text-[var(--text-primary)]"
+                  <div className="space-y-2">
+                    <div className="flex min-h-[44px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 select-none">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="copy-received-images-switch"
+                          className="block cursor-pointer text-[12px] font-medium text-[var(--text-primary)]"
+                        >
+                          Copy received images to clipboard
+                        </label>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          Lets Gboard paste received screenshots directly
+                        </p>
+                      </div>
+
+                      <Switch.Root
+                        id="copy-received-images-switch"
+                        checked={copyReceivedImages}
+                        onCheckedChange={handleToggleCopyReceivedImages}
+                        aria-label="Copy received images to clipboard"
+                        className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition before:absolute before:-inset-x-1 before:-inset-y-2.5"
+                        style={{
+                          borderColor: copyReceivedImages
+                            ? "var(--accent-primary)"
+                            : "var(--border-strong)",
+                          backgroundColor: copyReceivedImages
+                            ? "color-mix(in srgb, var(--accent-primary) 22%, var(--bg-elevated))"
+                            : "var(--bg-elevated)",
+                        }}
                       >
-                        Copy received images to clipboard
-                      </label>
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        Lets Gboard paste received screenshots directly
-                      </p>
+                        <Switch.Thumb
+                          className="block h-4 w-4 rounded-full kd-transition"
+                          style={{
+                            backgroundColor: copyReceivedImages
+                              ? "var(--accent-primary)"
+                              : "var(--text-muted)",
+                            transform: copyReceivedImages
+                              ? "translateX(20px)"
+                              : "translateX(0px)",
+                          }}
+                        />
+                      </Switch.Root>
                     </div>
 
-                    <Switch.Root
-                      id="copy-received-images-switch"
-                      checked={copyReceivedImages}
-                      onCheckedChange={handleToggleCopyReceivedImages}
-                      aria-label="Copy received images to clipboard"
-                      className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition before:absolute before:-inset-x-1 before:-inset-y-2.5"
-                      style={{
-                        borderColor: copyReceivedImages
-                          ? "var(--accent-primary)"
-                          : "var(--border-strong)",
-                        backgroundColor: copyReceivedImages
-                          ? "color-mix(in srgb, var(--accent-primary) 22%, var(--bg-elevated))"
-                          : "var(--bg-elevated)",
-                      }}
-                    >
-                      <Switch.Thumb
-                        className="block h-4 w-4 rounded-full kd-transition"
-                        style={{
-                          backgroundColor: copyReceivedImages
-                            ? "var(--accent-primary)"
-                            : "var(--text-muted)",
-                          transform: copyReceivedImages
-                            ? "translateX(20px)"
-                            : "translateX(0px)",
-                        }}
-                      />
-                    </Switch.Root>
+                    {(() => {
+                      const state = shizukuStatus?.state ?? "unavailable";
+                      const canToggle = state !== "unavailable" && state !== "not_running";
+                      const isChecked =
+                        state === "active" ||
+                        (canToggle && Boolean(shizukuStatus?.enabled));
+                      const statusMeta: Record<
+                        NonNullable<ShizukuStatus["state"]>,
+                        { label: string; color: string; hint: string }
+                      > = {
+                        active: {
+                          label: "Active",
+                          color: "var(--status-lan)",
+                          hint: "Auto-syncing non-sensitive clips in background",
+                        },
+                        ready: {
+                          label: "Ready",
+                          color: "var(--accent-primary)",
+                          hint: "Toggle on to auto-sync Android clipboard to paired devices",
+                        },
+                        permission_required: {
+                          label: "Grant Permission",
+                          color: "var(--status-relay)",
+                          hint: "Approve KlipDrop in Shizuku to enable background sync",
+                        },
+                        not_running: {
+                          label: "Shizuku not running",
+                          color: "var(--status-relay)",
+                          hint: "Start Shizuku after reboot — 1-Tap push remains available",
+                        },
+                        unavailable: {
+                          label: "Install Shizuku",
+                          color: "var(--text-muted)",
+                          hint: "Optional 0-tap background sync — 1-Tap push remains available",
+                        },
+                      };
+                      const meta = statusMeta[state];
+
+                      return (
+                        <div className="flex min-h-[44px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 select-none">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label
+                                htmlFor="shizuku-auto-sync-switch"
+                                className="cursor-pointer text-[12px] font-medium text-[var(--text-primary)]"
+                              >
+                                0-Tap Auto-Sync (Shizuku)
+                              </label>
+                              {state === "permission_required" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => requestAndroidShizukuPermission()}
+                                  className="kd-focus-ring relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[10px] font-semibold kd-transition before:absolute before:-inset-x-1 before:-inset-y-2 hover:opacity-90"
+                                  style={{
+                                    borderColor: meta.color,
+                                    color: meta.color,
+                                    backgroundColor:
+                                      "color-mix(in srgb, var(--status-relay) 12%, var(--bg-elevated))",
+                                  }}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: meta.color }}
+                                    aria-hidden="true"
+                                  />
+                                  {meta.label}
+                                </button>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                                  style={{
+                                    borderColor:
+                                      state === "unavailable"
+                                        ? "var(--border-subtle)"
+                                        : meta.color,
+                                    color: meta.color,
+                                    backgroundColor: "var(--bg-elevated)",
+                                  }}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: meta.color }}
+                                    aria-hidden="true"
+                                  />
+                                  {meta.label}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {meta.hint}
+                            </p>
+                          </div>
+
+                          <Switch.Root
+                            id="shizuku-auto-sync-switch"
+                            checked={isChecked}
+                            disabled={!canToggle}
+                            onCheckedChange={handleToggleShizukuAutoSync}
+                            aria-label="0-Tap Auto-Sync (Shizuku)"
+                            className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition before:absolute before:-inset-x-1 before:-inset-y-2.5 disabled:cursor-not-allowed disabled:opacity-50"
+                            style={{
+                              borderColor: isChecked
+                                ? "var(--accent-primary)"
+                                : "var(--border-strong)",
+                              backgroundColor: isChecked
+                                ? "color-mix(in srgb, var(--accent-primary) 22%, var(--bg-elevated))"
+                                : "var(--bg-elevated)",
+                            }}
+                          >
+                            <Switch.Thumb
+                              className="block h-4 w-4 rounded-full kd-transition"
+                              style={{
+                                backgroundColor: isChecked
+                                  ? "var(--accent-primary)"
+                                  : "var(--text-muted)",
+                                transform: isChecked
+                                  ? "translateX(20px)"
+                                  : "translateX(0px)",
+                              }}
+                            />
+                          </Switch.Root>
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : null}
 

@@ -11,3 +11,9 @@ apps/desktop/src-tauri/target/
 dist/
 pnpm-lock.yaml
 Cargo.lock
+
+# Android Release Signing (NEVER COMMIT)
+*.jks
+*.keystore
+keystore.properties
+key.properties

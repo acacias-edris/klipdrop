@@ -207,5 +207,20 @@ object KlipDropShareBridge {
       }
       return jsonArray.toString()
     }
+
+    @JavascriptInterface
+    fun getShizukuStatus(): String {
+      return ShizukuClipboardManager.getStatus().toJsonObject().toString()
+    }
+
+    @JavascriptInterface
+    fun requestShizukuPermission() {
+      ShizukuClipboardManager.requestPermission()
+    }
+
+    @JavascriptInterface
+    fun setShizukuAutoSync(enabled: Boolean) {
+      ShizukuClipboardManager.setEnabled(enabled)
+    }
   }
 }

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::jint;
+use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use klipdrop_core::CoreCommand;
 use serde::Serialize;
@@ -245,4 +245,27 @@ pub extern "system" fn Java_com_klipdrop_app_KlipDropNativeBridge_pushClipboardI
     });
 
     1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_klipdrop_app_KlipDropNativeBridge_isRemoteTextSuppressed(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) -> jboolean {
+    let Some(app) = ANDROID_APP_HANDLE.get() else {
+        return JNI_FALSE;
+    };
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return JNI_FALSE;
+    };
+    let Ok(java_str) = env.get_string(&text) else {
+        return JNI_FALSE;
+    };
+    let raw_text = java_str.to_string_lossy();
+    if state.clipboard_sync.is_remote_text_suppressed(&raw_text) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
 }

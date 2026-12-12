@@ -128,6 +128,10 @@ impl EchoGuard {
     pub fn is_suppressed_png(&mut self, png_sha256: &str, now: Instant) -> bool {
         self.is_suppressed(SuppressionScope::ImagePng, png_sha256, now)
     }
+
+    pub fn is_suppressed_text(&mut self, text_sha256: &str, now: Instant) -> bool {
+        self.is_suppressed(SuppressionScope::Text, text_sha256, now)
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

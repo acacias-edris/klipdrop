@@ -12,6 +12,15 @@
 -keepclassmembers class com.klipdrop.app.KlipDropShareBridge$JsBridge {
     public *;
 }
+-keep class com.klipdrop.app.ShizukuClipboardUserService {
+    *;
+}
+-keep interface com.klipdrop.app.IClipboardWatcher { *; }
+-keep class com.klipdrop.app.IClipboardWatcher$** { *; }
+-keep interface com.klipdrop.app.IClipboardCallback { *; }
+-keep class com.klipdrop.app.IClipboardCallback$** { *; }
+-keep interface android.content.IOnPrimaryClipChangedListener { *; }
+-keep class android.content.IOnPrimaryClipChangedListener$** { *; }
 
 # Uncomment this to preserve the line number information for
 # debugging stack traces.

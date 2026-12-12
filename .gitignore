@@ -26,3 +26,9 @@ qa-screenshots/
 ERROR_LOG.md
 .DS_Store
 Thumbs.db
+
+# Android Release Signing (NEVER COMMIT)
+*.jks
+*.keystore
+keystore.properties
+key.properties

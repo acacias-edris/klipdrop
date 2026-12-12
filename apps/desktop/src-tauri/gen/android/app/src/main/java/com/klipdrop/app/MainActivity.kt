@@ -22,6 +22,7 @@ class MainActivity : TauriActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     isAlive = true
+    ShizukuClipboardManager.init(applicationContext)
     val obsidianSlate = Color.parseColor("#0B0D10")
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(obsidianSlate),
@@ -77,6 +78,7 @@ class MainActivity : TauriActivity() {
       webView.addJavascriptInterface(KlipDropShareBridge.JsBridge(), "KlipDropAndroid")
     }
     KlipDropShareBridge.attachWebView(webView)
+    ShizukuClipboardManager.attachWebView(webView)
 
     if (!backCallbackRegistered) {
       backCallbackRegistered = true
@@ -105,6 +107,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     appWebView?.let { clampTextZoom(it) }
+    ShizukuClipboardManager.syncServiceBinding()
   }
 
   private fun clampTextZoom(webView: WebView) {

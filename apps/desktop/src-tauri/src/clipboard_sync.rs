@@ -88,6 +88,14 @@ impl ClipboardSyncController {
         }
     }
 
+    pub fn is_remote_text_suppressed(&self, text: &str) -> bool {
+        let sha = normalized_text_sha256(text);
+        if let Ok(mut g) = self.guard.lock() {
+            return g.is_suppressed_text(&sha, Instant::now());
+        }
+        false
+    }
+
     pub fn suppress_image_png(&self, item_id: Option<&str>, png_bytes: &[u8]) {
         let png_sha = sha256_hex(png_bytes);
         let rgba_sha = decode_png_to_rgba(png_bytes)
