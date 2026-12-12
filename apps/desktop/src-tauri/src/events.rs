@@ -12,6 +12,13 @@ use crate::state::{
     DesktopPeer, DesktopState, DesktopUiEvent, StoredClipboardItem, SENSITIVE_ITEM_TTL,
 };
 
+fn sync_android_foreground_service(app: &AppHandle, connected_count: usize, room_code: &str) {
+    #[cfg(target_os = "android")]
+    crate::android_bridge::sync_foreground_service(app, connected_count, room_code);
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, connected_count, room_code);
+}
+
 pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreEvent>) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -52,7 +59,7 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
                 (rt.peers.len(), rt.foreground_service_stopped_by_user)
             };
             if !stopped {
-                crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
+                sync_android_foreground_service(app, connected_count, &room_code);
             }
             let _ = app.emit("klipdrop://event", DesktopUiEvent::RoomReady { room_code });
         }
@@ -111,7 +118,7 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
                 rt.foreground_service_stopped_by_user = false;
                 (rt.peers.len(), rt.room_code.clone())
             };
-            crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
+            sync_android_foreground_service(app, connected_count, &room_code);
         }
         CoreEvent::PeerPathUpdated { peer_id, path } => {
             if let Some(peer) = state.runtime.write().await.peers.get_mut(&peer_id) {
@@ -133,7 +140,7 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
                 )
             };
             if !stopped {
-                crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
+                sync_android_foreground_service(app, connected_count, &room_code);
             }
             let _ = app.emit(
                 "klipdrop://event",

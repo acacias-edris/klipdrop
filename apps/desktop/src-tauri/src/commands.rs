@@ -114,20 +114,23 @@ pub async fn join_room(
     Ok(normalized)
 }
 
-#[tauri::command]
-pub async fn send_clipboard_text(
-    state: State<'_, DesktopState>,
-    app: AppHandle,
+pub async fn dispatch_local_clipboard_text(
+    state: &DesktopState,
+    app: &AppHandle,
     text: String,
     kind: ClipboardKind,
     sensitive: bool,
     item_id: Option<String>,
+    emit_ui_event: bool,
 ) -> Result<(), String> {
     if state.clipboard_sync.is_paused() {
         return Err("clipboard sync is paused".to_owned());
     }
-    let stored_id = item_id.filter(|s| !s.trim().is_empty());
-    if let Some(ref id) = stored_id {
+    let resolved_id = item_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| emit_ui_event.then(|| uuid::Uuid::new_v4().to_string()));
+
+    if let Some(ref id) = resolved_id {
         let id = id.clone();
         state.runtime.write().await.store_clipboard_item(
             id.clone(),
@@ -151,9 +154,36 @@ pub async fn send_clipboard_text(
             });
         }
     }
+
     state
         .clipboard_sync
-        .suppress_text(stored_id.as_deref(), &text);
+        .suppress_text(resolved_id.as_deref(), &text);
+
+    if emit_ui_event {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = app.emit(
+            "klipdrop://event",
+            DesktopUiEvent::ClipboardReceived {
+                item_id: resolved_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                kind,
+                mime: "text/plain".to_owned(),
+                text: if sensitive { None } else { Some(text.clone()) },
+                image_base64: None,
+                image_bytes_len: 0,
+                peer_id: state.identity.device_id.clone(),
+                device_name: state.identity.device_name.clone(),
+                path: klipdrop_core::protocol::ConnectionPath::Local,
+                sensitive,
+                masked: sensitive,
+                created_at,
+                is_local: true,
+            },
+        );
+    }
+
     state
         .cmd_tx
         .send(CoreCommand::SendClipboard {
@@ -165,6 +195,95 @@ pub async fn send_clipboard_text(
         })
         .await
         .map_err(|e| format!("failed to send clipboard text: {e}"))
+}
+
+pub async fn dispatch_local_clipboard_image(
+    state: &DesktopState,
+    app: &AppHandle,
+    bytes: Vec<u8>,
+    mime: String,
+    item_id: Option<String>,
+    emit_ui_event: bool,
+) -> Result<(), String> {
+    if state.clipboard_sync.is_paused() {
+        return Err("clipboard sync is paused".to_owned());
+    }
+    let resolved_mime = if mime.is_empty() {
+        "image/png".to_owned()
+    } else {
+        mime
+    };
+    let resolved_id = item_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| emit_ui_event.then(|| uuid::Uuid::new_v4().to_string()));
+
+    if let Some(ref id) = resolved_id {
+        state.runtime.write().await.store_clipboard_item(
+            id.clone(),
+            StoredClipboardItem {
+                kind: ClipboardKind::Image,
+                text: None,
+                image_png: Some(bytes.clone()),
+                sensitive: false,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    state
+        .clipboard_sync
+        .suppress_image_png(resolved_id.as_deref(), &bytes);
+
+    if emit_ui_event {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let image_bytes_len = bytes.len();
+        let image_base64 = Some(STANDARD.encode(&bytes));
+        let _ = app.emit(
+            "klipdrop://event",
+            DesktopUiEvent::ClipboardReceived {
+                item_id: resolved_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                kind: ClipboardKind::Image,
+                mime: resolved_mime.clone(),
+                text: None,
+                image_base64,
+                image_bytes_len,
+                peer_id: state.identity.device_id.clone(),
+                device_name: state.identity.device_name.clone(),
+                path: klipdrop_core::protocol::ConnectionPath::Local,
+                sensitive: false,
+                masked: false,
+                created_at,
+                is_local: true,
+            },
+        );
+    }
+
+    state
+        .cmd_tx
+        .send(CoreCommand::SendClipboard {
+            kind: ClipboardKind::Image,
+            mime: resolved_mime,
+            text: None,
+            image_bytes: Some(bytes),
+            sensitive: false,
+        })
+        .await
+        .map_err(|e| format!("failed to send clipboard image: {e}"))
+}
+
+#[tauri::command]
+pub async fn send_clipboard_text(
+    state: State<'_, DesktopState>,
+    app: AppHandle,
+    text: String,
+    kind: ClipboardKind,
+    sensitive: bool,
+    item_id: Option<String>,
+) -> Result<(), String> {
+    dispatch_local_clipboard_text(&state, &app, text, kind, sensitive, item_id, false).await
 }
 
 #[tauri::command]
@@ -207,47 +326,15 @@ pub async fn reveal_sensitive_item(
 #[tauri::command]
 pub async fn send_clipboard_image(
     state: State<'_, DesktopState>,
+    app: AppHandle,
     image_base64: String,
     mime: String,
     item_id: Option<String>,
 ) -> Result<(), String> {
-    if state.clipboard_sync.is_paused() {
-        return Err("clipboard sync is paused".to_owned());
-    }
     let bytes = STANDARD
         .decode(image_base64.trim())
         .map_err(|e| format!("invalid base64 image payload: {e}"))?;
-    let stored_id = item_id.filter(|s| !s.trim().is_empty());
-    if let Some(ref id) = stored_id {
-        state.runtime.write().await.store_clipboard_item(
-            id.clone(),
-            StoredClipboardItem {
-                kind: ClipboardKind::Image,
-                text: None,
-                image_png: Some(bytes.clone()),
-                sensitive: false,
-                created_at: Instant::now(),
-            },
-        );
-    }
-    state
-        .clipboard_sync
-        .suppress_image_png(stored_id.as_deref(), &bytes);
-    state
-        .cmd_tx
-        .send(CoreCommand::SendClipboard {
-            kind: ClipboardKind::Image,
-            mime: if mime.is_empty() {
-                "image/png".to_owned()
-            } else {
-                mime
-            },
-            text: None,
-            image_bytes: Some(bytes),
-            sensitive: false,
-        })
-        .await
-        .map_err(|e| format!("failed to send clipboard image: {e}"))
+    dispatch_local_clipboard_image(&state, &app, bytes, mime, item_id, false).await
 }
 
 #[tauri::command]

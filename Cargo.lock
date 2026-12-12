@@ -2529,6 +2529,7 @@ dependencies = [
  "clipboard-win",
  "dirs 5.0.1",
  "hex",
+ "jni",
  "klipdrop-core",
  "objc2",
  "objc2-app-kit",

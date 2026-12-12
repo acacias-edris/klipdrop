@@ -1,3 +1,4 @@
+#[cfg(target_os = "android")]
 pub mod android_bridge;
 pub mod clipboard_codec;
 pub mod clipboard_concealed;
@@ -144,6 +145,9 @@ pub fn run() {
             drop(engine_handle);
 
             app.manage(desktop_state);
+
+            #[cfg(target_os = "android")]
+            android_bridge::set_app_handle(app_handle.clone());
 
             #[cfg(desktop)]
             clipboard_sync

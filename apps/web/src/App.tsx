@@ -24,6 +24,12 @@ import { TopStatusBar } from "./components/TopStatusBar";
 import { TransferDropzone } from "./components/TransferDropzone";
 import { useKlipDropEngine } from "./hooks/useKlipDropEngine";
 import {
+  base64PngToImageFile,
+  consumePendingAndroidShares,
+  parseAndroidSharePayload,
+  type AndroidSharePayload,
+} from "./services/android-share";
+import {
   cancelBarcodeScan,
   parseScannedPairingPayload,
 } from "./services/qr-scanner";
@@ -57,6 +63,7 @@ export default function App() {
   const {
     isDesktop,
     isAndroid,
+    transportReady,
     demoMode,
     guestModeActive,
     pairingCode,
@@ -83,6 +90,7 @@ export default function App() {
     handleToggleTrust,
     handleFilesSelected: engineHandleFilesSelected,
     handlePickFiles,
+    handleSendFilePaths,
     handleRespondFileOffer,
     pushTextClip,
     pushPastedImage,
@@ -168,6 +176,89 @@ export default function App() {
   const remoteDevices = devices.filter((d) => !d.isThisDevice);
   const targetDevice =
     remoteDevices.find((d) => d.id === targetDeviceId) ?? remoteDevices[0];
+
+  const pendingAndroidSharesRef = useRef<AndroidSharePayload[]>([]);
+  const targetDeviceRef = useRef(targetDevice);
+  const transportReadyRef = useRef(transportReady);
+  targetDeviceRef.current = targetDevice;
+  transportReadyRef.current = transportReady;
+
+  const dispatchAndroidShare = useCallback(
+    (payload: AndroidSharePayload, target: PeerDevice) => {
+      switch (payload.kind) {
+        case "text": {
+          if (pushTextClip(payload.text)) {
+            toast("Sent shared text");
+          }
+          break;
+        }
+        case "image": {
+          const imageFile = base64PngToImageFile(payload.base64Png);
+          void pushPastedImage(imageFile);
+          break;
+        }
+        case "files": {
+          setMobileTab("transfers");
+          void handleSendFilePaths(payload.paths, target)
+            .then((sent) => {
+              if (sent) {
+                toast(
+                  `Sending ${payload.paths.length} file${
+                    payload.paths.length === 1 ? "" : "s"
+                  } to ${target.name}`
+                );
+              }
+            })
+            .catch((err) => {
+              const detail = err instanceof Error ? err.message : String(err);
+              toast.error(`Failed to send shared files: ${detail}`);
+            });
+          break;
+        }
+      }
+    },
+    [handleSendFilePaths, pushPastedImage, pushTextClip]
+  );
+
+  const enqueueOrDispatchAndroidShare = useCallback(
+    (rawPayload: unknown) => {
+      const payload = parseAndroidSharePayload(rawPayload);
+      if (!payload) return;
+      const target = targetDeviceRef.current;
+      if (transportReadyRef.current && target) {
+        dispatchAndroidShare(payload, target);
+      } else {
+        pendingAndroidSharesRef.current.push(payload);
+        toast("Queued for send — waiting for paired device...");
+      }
+    },
+    [dispatchAndroidShare]
+  );
+
+  useEffect(() => {
+    if (!isDesktop || !isAndroid) return;
+    window.__klipdropOnAndroidShare = enqueueOrDispatchAndroidShare;
+    return () => {
+      delete window.__klipdropOnAndroidShare;
+    };
+  }, [enqueueOrDispatchAndroidShare, isAndroid, isDesktop]);
+
+  useEffect(() => {
+    if (!isDesktop || !isAndroid || !transportReady) return;
+    const initialShares = consumePendingAndroidShares();
+    for (const share of initialShares) {
+      enqueueOrDispatchAndroidShare(share);
+    }
+  }, [enqueueOrDispatchAndroidShare, isAndroid, isDesktop, transportReady]);
+
+  useEffect(() => {
+    if (!transportReady || !targetDevice) return;
+    if (pendingAndroidSharesRef.current.length === 0) return;
+    const queued = pendingAndroidSharesRef.current.splice(0);
+    for (const payload of queued) {
+      dispatchAndroidShare(payload, targetDevice);
+    }
+  }, [dispatchAndroidShare, targetDevice, transportReady]);
 
   const handleFilesSelected = useCallback(
     (fileList: File[] | FileList) => {

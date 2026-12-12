@@ -145,6 +145,7 @@ export function useKlipDropEngine(
   const [relayCapMb, setRelayCapMb] = useState(RELAY_DAILY_LIMIT_MB);
   const [saveDirName, setSaveDirName] = useState<string | null>(null);
   const [copyReceivedImages, setCopyReceivedImagesState] = useState(true);
+  const [transportReady, setTransportReady] = useState(demoMode);
   const [pendingFilesCount, setPendingFilesCount] = useState(0);
   const [hasRemoteHistory, setHasRemoteHistory] = useState(false);
 
@@ -300,6 +301,9 @@ export function useKlipDropEngine(
         await adapter.setHostGuestDropEnabled(true);
       }
       await adapter.start(roomCode, joinedAsGuest);
+      if (!disposed) {
+        setTransportReady(true);
+      }
     };
 
     void boot().catch((err) => {
@@ -310,6 +314,7 @@ export function useKlipDropEngine(
 
     return () => {
       disposed = true;
+      setTransportReady(false);
       const current = transportRef.current;
       transportRef.current = null;
       void current?.disconnect();
@@ -451,6 +456,17 @@ export function useKlipDropEngine(
         const detail = err instanceof Error ? err.message : String(err);
         toast.error(`File send failed: ${detail}`);
       });
+    },
+    [demoMode]
+  );
+
+  const handleSendFilePaths = useCallback(
+    async (paths: string[], targetDevice: PeerDevice | undefined): Promise<boolean> => {
+      if (demoMode || paths.length === 0 || !targetDevice) return false;
+      const adapter = transportRef.current;
+      if (!adapter?.sendFilePaths) return false;
+      await adapter.sendFilePaths(targetDevice.id, paths);
+      return true;
     },
     [demoMode]
   );
@@ -707,6 +723,7 @@ export function useKlipDropEngine(
   return {
     isDesktop,
     isAndroid,
+    transportReady,
     demoMode,
     guestModeActive,
     roomCode,
@@ -735,6 +752,7 @@ export function useKlipDropEngine(
     handleToggleTrust,
     handleFilesSelected,
     handlePickFiles,
+    handleSendFilePaths,
     handleRespondFileOffer,
     pushTextClip,
     pushPastedImage,
