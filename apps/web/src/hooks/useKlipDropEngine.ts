@@ -144,6 +144,7 @@ export function useKlipDropEngine(
   );
   const [relayCapMb, setRelayCapMb] = useState(RELAY_DAILY_LIMIT_MB);
   const [saveDirName, setSaveDirName] = useState<string | null>(null);
+  const [copyReceivedImages, setCopyReceivedImagesState] = useState(true);
   const [pendingFilesCount, setPendingFilesCount] = useState(0);
   const [hasRemoteHistory, setHasRemoteHistory] = useState(false);
 
@@ -278,6 +279,10 @@ export function useKlipDropEngine(
           onClipboardPausedChanged: (paused) => {
             if (disposed) return;
             syncPausedCbRef.current?.(paused);
+          },
+          onCopyReceivedImagesChanged: (enabled) => {
+            if (disposed) return;
+            setCopyReceivedImagesState(enabled);
           },
           onNotice: (message) => toast(message),
           onError: (message) => toast.error(message),
@@ -597,6 +602,16 @@ export function useKlipDropEngine(
     );
   }, []);
 
+  const handleToggleCopyReceivedImages = useCallback((enabled: boolean) => {
+    setCopyReceivedImagesState(enabled);
+    void transportRef.current?.setCopyReceivedImages?.(enabled);
+    toast(
+      enabled
+        ? "Received images will copy to clipboard"
+        : "Received images won't copy to clipboard"
+    );
+  }, []);
+
   const localOs = devices.find((d) => d.isThisDevice)?.os;
   const isAndroid =
     localOs === "android" ||
@@ -711,6 +726,7 @@ export function useKlipDropEngine(
     relayRemainingMb,
     relayCapMb,
     saveDirName,
+    copyReceivedImages,
     canPickDirectory,
     pendingFilesCount,
     hasRemoteHistory,
@@ -726,6 +742,7 @@ export function useKlipDropEngine(
     handleCancelTransfer,
     handleResendTransfer,
     handleToggleDirectOnly,
+    handleToggleCopyReceivedImages,
     handlePickSaveDirectory,
     handleOpenSaveFolder,
     handleOpenFileInFolder,

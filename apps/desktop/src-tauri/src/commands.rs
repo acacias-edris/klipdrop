@@ -69,6 +69,7 @@ pub async fn get_desktop_bootstrap(
         room_code: rt.room_code.clone(),
         guest_mode: rt.guest_mode,
         clipboard_paused: state.clipboard_sync.is_paused(),
+        copy_received_images: rt.settings.copy_received_images,
         download_dir: rt.settings.download_dir.to_string_lossy().into_owned(),
         duplicate_policy: rt.settings.duplicate_policy,
         direct_only_large_files: rt.settings.direct_only_large_files,
@@ -97,6 +98,7 @@ pub async fn join_room(
         let mut rt = state.runtime.write().await;
         rt.room_code = normalized.clone();
         rt.guest_mode = guest_mode;
+        rt.foreground_service_stopped_by_user = false;
         rt.peers.clear();
     }
     state
@@ -400,6 +402,26 @@ pub async fn set_clipboard_paused(
     let _ = app.emit(
         "klipdrop://event",
         DesktopUiEvent::ClipboardPausedChanged { paused },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_copy_received_images(
+    state: State<'_, DesktopState>,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    state.clipboard_sync.set_copy_received_images(enabled);
+    let settings = {
+        let mut rt = state.runtime.write().await;
+        rt.settings.copy_received_images = enabled;
+        rt.settings.clone()
+    };
+    save_settings(&state.data_dir, &settings).await?;
+    let _ = app.emit(
+        "klipdrop://event",
+        DesktopUiEvent::CopyReceivedImagesChanged { enabled },
     );
     Ok(())
 }

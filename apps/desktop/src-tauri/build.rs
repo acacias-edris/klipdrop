@@ -15,6 +15,7 @@ fn main() {
             "set_host_guest_drop_enabled",
             "set_device_trusted",
             "set_clipboard_paused",
+            "set_copy_received_images",
             "pick_download_folder",
             "pick_files",
             "open_save_folder",

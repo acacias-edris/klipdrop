@@ -43,6 +43,7 @@ export interface TransportCallbacks {
   onPendingQueueChanged: (count: number) => void;
   onDownloadDirChanged?: (dirNameOrPath: string) => void;
   onClipboardPausedChanged?: (paused: boolean) => void;
+  onCopyReceivedImagesChanged?: (enabled: boolean) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
 }
@@ -81,6 +82,7 @@ export interface TransportAdapter {
   ): Promise<void> | void;
   setHostGuestDropEnabled(enabled: boolean): Promise<void> | void;
   setClipboardPaused(paused: boolean): Promise<void> | void;
+  setCopyReceivedImages?(enabled: boolean): Promise<void> | void;
   setDirectOnlyLargeFiles(enabled: boolean): Promise<void> | void;
   pickSaveDirectory(): Promise<string | null>;
   openSaveFolder?(): Promise<void>;

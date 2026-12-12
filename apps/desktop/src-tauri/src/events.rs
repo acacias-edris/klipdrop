@@ -46,7 +46,14 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
 
     match ev {
         CoreEvent::RoomReady { room_code } => {
-            state.runtime.write().await.room_code = room_code.clone();
+            let (connected_count, stopped) = {
+                let mut rt = state.runtime.write().await;
+                rt.room_code = room_code.clone();
+                (rt.peers.len(), rt.foreground_service_stopped_by_user)
+            };
+            if !stopped {
+                crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
+            }
             let _ = app.emit("klipdrop://event", DesktopUiEvent::RoomReady { room_code });
         }
         CoreEvent::PeerDiscoveredLan(_) => {}
@@ -99,6 +106,12 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
                 true,
             )
             .await;
+            let (connected_count, room_code) = {
+                let mut rt = state.runtime.write().await;
+                rt.foreground_service_stopped_by_user = false;
+                (rt.peers.len(), rt.room_code.clone())
+            };
+            crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
         }
         CoreEvent::PeerPathUpdated { peer_id, path } => {
             if let Some(peer) = state.runtime.write().await.peers.get_mut(&peer_id) {
@@ -110,7 +123,18 @@ async fn handle_core_event(app: &AppHandle, ev: CoreEvent) {
             );
         }
         CoreEvent::PeerDisconnected { peer_id } => {
-            state.runtime.write().await.peers.remove(&peer_id);
+            let (connected_count, room_code, stopped) = {
+                let mut rt = state.runtime.write().await;
+                rt.peers.remove(&peer_id);
+                (
+                    rt.peers.len(),
+                    rt.room_code.clone(),
+                    rt.foreground_service_stopped_by_user,
+                )
+            };
+            if !stopped {
+                crate::android_bridge::sync_foreground_service(app, connected_count, &room_code);
+            }
             let _ = app.emit(
                 "klipdrop://event",
                 DesktopUiEvent::PeerDisconnected { peer_id },

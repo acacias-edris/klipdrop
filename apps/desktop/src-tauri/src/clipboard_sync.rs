@@ -8,7 +8,6 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use klipdrop_core::protocol::{ClipboardKind, ConnectionPath};
 use klipdrop_core::{ClipboardBackend, CoreCommand, CoreError, NotificationBackend};
-use tauri::image::Image;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
@@ -53,13 +52,15 @@ enum PollUpdate {
 
 pub struct ClipboardSyncController {
     paused: AtomicBool,
+    copy_received_images: AtomicBool,
     guard: Mutex<EchoGuard>,
 }
 
 impl ClipboardSyncController {
-    pub fn new(initially_paused: bool) -> Self {
+    pub fn new(initially_paused: bool, copy_received_images: bool) -> Self {
         Self {
             paused: AtomicBool::new(initially_paused),
+            copy_received_images: AtomicBool::new(copy_received_images),
             guard: Mutex::new(EchoGuard::default()),
         }
     }
@@ -70,6 +71,14 @@ impl ClipboardSyncController {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn is_copy_received_images_enabled(&self) -> bool {
+        self.copy_received_images.load(Ordering::Acquire)
+    }
+
+    pub fn set_copy_received_images(&self, enabled: bool) {
+        self.copy_received_images.store(enabled, Ordering::Release);
     }
 
     pub fn suppress_text(&self, item_id: Option<&str>, text: &str) {
@@ -151,35 +160,51 @@ impl ClipboardSyncController {
                 if let Ok(mut g) = self.guard.lock() {
                     g.record_remote_image(item_id, Some(png_sha), Some(rgba_sha), Instant::now());
                 }
-                let read_back_digests = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), String> {
-                    let img = Image::new_owned(rgba, width, height);
-                    app_clone
-                        .clipboard()
-                        .write_image(&img)
-                        .map_err(|e| e.to_string())?;
-                    if let Ok(rb) = app_clone.clipboard().read_image() {
-                        let rb_w = rb.width();
-                        let rb_h = rb.height();
-                        let rb_rgba = rb.rgba();
-                        let rb_rgba_sha = Some(rgba_digest_hex(rb_w, rb_h, rb_rgba));
-                        let rb_png_sha = encode_rgba_to_png(rb_w, rb_h, rb_rgba)
-                            .ok()
-                            .map(|b| sha256_hex(&b));
-                        Ok((rb_png_sha, rb_rgba_sha))
-                    } else {
-                        Ok((None, None))
+
+                #[cfg(target_os = "android")]
+                {
+                    let _ = (width, height, rgba);
+                    if !self.is_copy_received_images_enabled() {
+                        return Ok(());
                     }
-                })
-                .await
-                .map_err(|e| format!("clipboard image write join failed: {e}"))??;
-                if read_back_digests.0.is_some() || read_back_digests.1.is_some() {
-                    if let Ok(mut g) = self.guard.lock() {
-                        g.record_remote_image(
-                            item_id,
-                            read_back_digests.0,
-                            read_back_digests.1,
-                            Instant::now(),
-                        );
+                    crate::android_bridge::write_image_png(&app_clone, png_bytes).await?;
+                    return Ok(());
+                }
+
+                #[cfg(not(target_os = "android"))]
+                {
+                    use tauri::image::Image;
+
+                    let read_back_digests = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), String> {
+                        let img = Image::new_owned(rgba, width, height);
+                        app_clone
+                            .clipboard()
+                            .write_image(&img)
+                            .map_err(|e| e.to_string())?;
+                        if let Ok(rb) = app_clone.clipboard().read_image() {
+                            let rb_w = rb.width();
+                            let rb_h = rb.height();
+                            let rb_rgba = rb.rgba();
+                            let rb_rgba_sha = Some(rgba_digest_hex(rb_w, rb_h, rb_rgba));
+                            let rb_png_sha = encode_rgba_to_png(rb_w, rb_h, rb_rgba)
+                                .ok()
+                                .map(|b| sha256_hex(&b));
+                            Ok((rb_png_sha, rb_rgba_sha))
+                        } else {
+                            Ok((None, None))
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("clipboard image write join failed: {e}"))??;
+                    if read_back_digests.0.is_some() || read_back_digests.1.is_some() {
+                        if let Ok(mut g) = self.guard.lock() {
+                            g.record_remote_image(
+                                item_id,
+                                read_back_digests.0,
+                                read_back_digests.1,
+                                Instant::now(),
+                            );
+                        }
                     }
                 }
             }

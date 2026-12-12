@@ -1,3 +1,4 @@
+import * as Switch from "@radix-ui/react-switch";
 import { formatRoomCode } from "@klipdrop/protocol";
 import {
   ArrowLeftRight,
@@ -74,6 +75,7 @@ export default function App() {
     relayRemainingMb,
     relayCapMb,
     saveDirName,
+    copyReceivedImages,
     canPickDirectory,
     pendingFilesCount,
     handleToggleGuestDrop,
@@ -88,6 +90,7 @@ export default function App() {
     handleCancelTransfer,
     handleResendTransfer,
     handleToggleDirectOnly,
+    handleToggleCopyReceivedImages,
     handlePickSaveDirectory,
     handleOpenSaveFolder,
     handleOpenFileInFolder,
@@ -499,6 +502,50 @@ export default function App() {
                   clipboardPaused={clipboardPaused}
                   onPausedBlocked={() => toast("Clipboard sync is paused")}
                 />
+
+                {isDesktop && isAndroid && !demoMode ? (
+                  <div className="flex min-h-[44px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 select-none">
+                    <div className="min-w-0">
+                      <label
+                        htmlFor="copy-received-images-switch"
+                        className="block cursor-pointer text-[12px] font-medium text-[var(--text-primary)]"
+                      >
+                        Copy received images to clipboard
+                      </label>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        Lets Gboard paste received screenshots directly
+                      </p>
+                    </div>
+
+                    <Switch.Root
+                      id="copy-received-images-switch"
+                      checked={copyReceivedImages}
+                      onCheckedChange={handleToggleCopyReceivedImages}
+                      aria-label="Copy received images to clipboard"
+                      className="kd-focus-ring relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border p-0.5 kd-transition before:absolute before:-inset-x-1 before:-inset-y-2.5"
+                      style={{
+                        borderColor: copyReceivedImages
+                          ? "var(--accent-primary)"
+                          : "var(--border-strong)",
+                        backgroundColor: copyReceivedImages
+                          ? "color-mix(in srgb, var(--accent-primary) 22%, var(--bg-elevated))"
+                          : "var(--bg-elevated)",
+                      }}
+                    >
+                      <Switch.Thumb
+                        className="block h-4 w-4 rounded-full kd-transition"
+                        style={{
+                          backgroundColor: copyReceivedImages
+                            ? "var(--accent-primary)"
+                            : "var(--text-muted)",
+                          transform: copyReceivedImages
+                            ? "translateX(20px)"
+                            : "translateX(0px)",
+                        }}
+                      />
+                    </Switch.Root>
+                  </div>
+                ) : null}
 
                 {clips.length === 0 ? (
                   <div className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center">

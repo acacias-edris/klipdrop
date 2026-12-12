@@ -37,6 +37,7 @@ interface DesktopBootstrapDto {
   roomCode: string;
   guestMode: boolean;
   clipboardPaused: boolean;
+  copyReceivedImages: boolean;
   downloadDir: string;
   duplicatePolicy: DuplicatePolicy;
   directOnlyLargeFiles: boolean;
@@ -114,6 +115,7 @@ type DesktopUiEvent =
       clipboardVisible: boolean;
     }
   | { type: "clipboard_paused_changed"; paused: boolean }
+  | { type: "copy_received_images_changed"; enabled: boolean }
   | { type: "download_dir_changed"; downloadDir: string }
   | { type: "notice"; message: string }
   | { type: "error"; message: string };
@@ -230,6 +232,7 @@ export class TauriInvokeTransport implements TransportAdapter {
     this.callbacks.onIdentityReady(bootstrap.identity);
     this.callbacks.onDownloadDirChanged?.(bootstrap.downloadDir);
     this.callbacks.onClipboardPausedChanged?.(bootstrap.clipboardPaused);
+    this.callbacks.onCopyReceivedImagesChanged?.(bootstrap.copyReceivedImages);
     this.callbacks.onRelayBudgetChanged(bootstrap.relayRemainingMb, bootstrap.relayCapMb);
     this.emitPeers();
 
@@ -378,6 +381,10 @@ export class TauriInvokeTransport implements TransportAdapter {
 
   async setClipboardPaused(paused: boolean): Promise<void> {
     await invoke("set_clipboard_paused", { paused });
+  }
+
+  async setCopyReceivedImages(enabled: boolean): Promise<void> {
+    await invoke("set_copy_received_images", { enabled });
   }
 
   async setDirectOnlyLargeFiles(enabled: boolean): Promise<void> {
@@ -629,6 +636,9 @@ export class TauriInvokeTransport implements TransportAdapter {
         break;
       case "clipboard_paused_changed":
         this.callbacks.onClipboardPausedChanged?.(ev.paused);
+        break;
+      case "copy_received_images_changed":
+        this.callbacks.onCopyReceivedImagesChanged?.(ev.enabled);
         break;
       case "download_dir_changed":
         this.callbacks.onDownloadDirChanged?.(ev.downloadDir);

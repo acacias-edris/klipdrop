@@ -22,6 +22,7 @@
     "allow-set-host-guest-drop-enabled",
     "allow-set-device-trusted",
     "allow-set-clipboard-paused",
+    "allow-set-copy-received-images",
     "allow-pick-download-folder",
     "allow-pick-files",
     "allow-open-save-folder",

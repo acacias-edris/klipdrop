@@ -1,3 +1,4 @@
+pub mod android_bridge;
 pub mod clipboard_codec;
 pub mod clipboard_concealed;
 pub mod clipboard_sync;
@@ -66,6 +67,11 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_barcode_scanner::init());
     }
 
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(android_bridge::init());
+    }
+
     builder
         .setup(|app| {
             let app_handle = app.handle().clone();
@@ -107,7 +113,10 @@ pub fn run() {
                 Ok::<_, String>((settings, handle))
             })?;
 
-            let clipboard_sync = Arc::new(ClipboardSyncController::new(settings.clipboard_paused));
+            let clipboard_sync = Arc::new(ClipboardSyncController::new(
+                settings.clipboard_paused,
+                settings.copy_received_images,
+            ));
             let _cb_backend = TauriClipboardBackend::new(app_handle.clone(), clipboard_sync.clone());
             let _notif_backend = TauriNotificationBackend::new(app_handle.clone());
 
@@ -168,6 +177,7 @@ pub fn run() {
             commands::set_host_guest_drop_enabled,
             commands::set_device_trusted,
             commands::set_clipboard_paused,
+            commands::set_copy_received_images,
             commands::pick_download_folder,
             commands::pick_files,
             commands::open_save_folder,

@@ -19,6 +19,10 @@ use crate::clipboard_sync::ClipboardSyncController;
 
 const SETTINGS_FILE: &str = "desktop_settings.json";
 
+fn default_copy_received_images() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettings {
@@ -26,6 +30,8 @@ pub struct DesktopSettings {
     pub duplicate_policy: DuplicatePolicy,
     pub direct_only_large_files: bool,
     pub clipboard_paused: bool,
+    #[serde(default = "default_copy_received_images")]
+    pub copy_received_images: bool,
 }
 
 impl DesktopSettings {
@@ -35,6 +41,7 @@ impl DesktopSettings {
             duplicate_policy: DuplicatePolicy::Rename,
             direct_only_large_files: false,
             clipboard_paused: false,
+            copy_received_images: true,
         }
     }
 }
@@ -95,6 +102,7 @@ pub struct StoredClipboardItem {
 pub struct RuntimeSnapshot {
     pub room_code: String,
     pub guest_mode: bool,
+    pub foreground_service_stopped_by_user: bool,
     pub settings: DesktopSettings,
     pub relay_remaining_mb: u64,
     pub relay_cap_mb: u64,
@@ -110,6 +118,7 @@ impl RuntimeSnapshot {
         Self {
             room_code,
             guest_mode: false,
+            foreground_service_stopped_by_user: false,
             settings,
             relay_remaining_mb: RELAY_DAILY_LIMIT_MB,
             relay_cap_mb: RELAY_DAILY_LIMIT_MB,
@@ -175,6 +184,7 @@ pub struct DesktopBootstrapDto {
     pub room_code: String,
     pub guest_mode: bool,
     pub clipboard_paused: bool,
+    pub copy_received_images: bool,
     pub download_dir: String,
     pub duplicate_policy: DuplicatePolicy,
     pub direct_only_large_files: bool,
@@ -278,6 +288,10 @@ pub enum DesktopUiEvent {
         paused: bool,
     },
     #[serde(rename_all = "camelCase")]
+    CopyReceivedImagesChanged {
+        enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     DownloadDirChanged {
         download_dir: String,
     },
@@ -369,6 +383,7 @@ mod tests {
             duplicate_policy: DuplicatePolicy::Overwrite,
             direct_only_large_files: true,
             clipboard_paused: true,
+            copy_received_images: false,
         };
         save_settings(dir.path(), &updated).await.expect("save settings");
 
@@ -377,5 +392,6 @@ mod tests {
         assert_eq!(reloaded.duplicate_policy, DuplicatePolicy::Overwrite);
         assert!(reloaded.direct_only_large_files);
         assert!(reloaded.clipboard_paused);
+        assert!(!reloaded.copy_received_images);
     }
 }
